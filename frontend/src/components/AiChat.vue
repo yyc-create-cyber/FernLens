@@ -5,6 +5,7 @@
  *  3. 生图 —— 把原图 + 提示词发给图像编辑模型，结果作为新图片加入图库。
  */
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { NSelect } from 'naive-ui'
 import Icon from '@/components/Icon'
 import { t, tx } from '@/lib/i18n'
 import {
@@ -13,6 +14,9 @@ import {
 } from '@/stores/editor'
 import { aiChat, aiImageEdit, bitmapToDataUrl, bitmapToJpegBlob } from '@/api/ai'
 import type { AiChatMessage, AiContentPart } from '@/api/ai'
+import {
+  allConfiguredModels, decodeModelKey, encodeModelKey, resolveActiveModel,
+} from '@/api/client'
 import { TONE_FIELDS, scaleAiAdjustments } from '@/api/types'
 import { PARAM_SENSITIVITY } from '@/lib/aiPrompt'
 import type { Adjustments } from '@/api/types'
@@ -54,9 +58,31 @@ const modes = computed<{ key: ChatMode; label: string }[]>(() => [
 ])
 
 const activeMessages = computed(() => messages[mode.value])
-/** 1 讨论 / 2 参数 走对话模型，3 生图 走图生图模型——两套端点各自判断。 */
-const configReady = computed(() =>
-  mode.value === 'image' ? aiImageConfigured() : aiConfigured())
+const availableModels = computed(() => allConfiguredModels(store.aiConfig))
+const modelSelectOptions = computed(() =>
+  availableModels.value.map((m) => ({ label: m.label, value: m.key })),
+)
+const pickedModelKey = reactive<Record<'llm' | 'image', string>>({ llm: '', image: '' })
+
+const currentModelKey = computed<string>({
+  get() {
+    const slot = mode.value === 'image' ? 'image' : 'llm'
+    const chosen = pickedModelKey[slot]
+    if (chosen && availableModels.value.some((m) => m.key === chosen)) return chosen
+    const def = resolveActiveModel(store.aiConfig, slot)
+    return def ? encodeModelKey(def) : ''
+  },
+  set(v: string) {
+    const slot = mode.value === 'image' ? 'image' : 'llm'
+    pickedModelKey[slot] = v || ''
+  },
+})
+
+/** 1 讨论 / 2 参数 走对话模型，3 生图 走图生图模型（均支持在面板内直接切换任意接口/模型）。 */
+const configReady = computed(() => {
+  if (currentModelKey.value) return true
+  return mode.value === 'image' ? aiImageConfigured() : aiConfigured()
+})
 const canSend = computed(() =>
   !!input.value.trim() && !sending.value && store.loaded && configReady.value)
 
@@ -143,7 +169,10 @@ async function runChat(kind: 'chat' | 'adjust', text: string): Promise<void> {
     ...history,
     { role: 'user', content: userContent(text, dataUrl) },
   ]
+  const selectedRef = decodeModelKey(currentModelKey.value)
   const result = await aiChat(store.aiConfig, requestMessages, {
+    providerId: selectedRef.providerId || undefined,
+    model: selectedRef.model || undefined,
     signal: controller?.signal,
     temperature: kind === 'adjust' ? 0.2 : 0.7,
   })
@@ -207,7 +236,10 @@ async function runImageEdit(prompt: string): Promise<void> {
   const bitmap = currentBitmap(true)
   if (!bitmap) throw new Error('没有可用的原图')
   const source = await bitmapToJpegBlob(bitmap, 1536, 0.92)
+  const selectedRef = decodeModelKey(currentModelKey.value)
   const result = await aiImageEdit(store.aiConfig, prompt, source, {
+    providerId: selectedRef.providerId || undefined,
+    model: selectedRef.model || undefined,
     signal: controller?.signal,
   })
   const ext = result.blob.type.includes('jpeg') ? 'jpg'
@@ -333,6 +365,19 @@ onBeforeUnmount(() => {
       >{{ m.label }}</button>
     </div>
 
+    <div class="ac-model-bar">
+      <NSelect
+        v-model:value="currentModelKey"
+        :options="modelSelectOptions"
+        size="tiny"
+        filterable
+        :placeholder="tx('未配置模型，点击右侧管理', 'No model — click Settings')"
+      />
+      <button class="mini square" :title="t('app.aiSettings')" @click="openAiSettings">
+        <Icon name="settings" :size="12" />
+      </button>
+    </div>
+
     <p class="ac-desc">{{ modeDesc }}</p>
 
     <div ref="listEl" class="ac-list">
@@ -395,9 +440,9 @@ onBeforeUnmount(() => {
   background: var(--glass-modal);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--glass-border);
   border-radius: var(--r-3);
-  box-shadow: 0 18px 55px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--glass-modal-shadow);
   overflow: hidden;
 }
 
@@ -447,10 +492,21 @@ onBeforeUnmount(() => {
 
 .ac-desc {
   flex: none;
-  margin: 8px 12px 6px;
+  margin: 6px 12px 6px;
   font-size: 10.5px;
   line-height: 1.55;
   color: var(--text-3);
+}
+.ac-model-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px 0;
+}
+.ac-model-bar :deep(.n-select) {
+  flex: 1;
+  min-width: 0;
 }
 
 .ac-list {
@@ -541,7 +597,7 @@ onBeforeUnmount(() => {
   flex: none;
   padding: 9px 10px 10px;
   border-top: 1px solid var(--line);
-  background: var(--panel-2);
+  background: var(--surface-1);
 }
 .ac-input textarea {
   display: block;

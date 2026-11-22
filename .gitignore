@@ -250,6 +250,7 @@ models/
 !frontend/src/lib/
 
 # 本地临时文件 / 工具残留（不入库）
+api.json
 tmp_*
 .cowork-temp/
 .trash/

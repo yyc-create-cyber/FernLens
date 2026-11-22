@@ -840,6 +840,102 @@ def test_polygon_mask():
         assert abs(int(out[5, 5, 0]) - 100) <= 2
 
 
+def test_ai_config_json_and_multiprovider():
+    """api.json 自动创建、无限接口与多模型读写、4 种格式请求转换。"""
+    import ai_providers
+    orig_path_fn = ai_providers.config_path
+    orig_http_json = ai_providers._http_json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_file = os.path.join(tmp, "api.json")
+        ai_providers.config_path = lambda: cfg_file
+        try:
+            # 1. GET /api/ai/config 自动创建 api.json
+            r = _get("/api/ai/config")
+            assert r.status_code == 200, r.text
+            assert os.path.isfile(cfg_file)
+            assert r.json()["providers"] == []
+
+            # 2. PUT /api/ai/config 写入 5 个接口（覆盖 4 种协议）及每接口多模型
+            payload = {
+                "active_llm": {"provider_id": "p2", "model": "gpt-4.1"},
+                "active_image": {"provider_id": "p4", "model": "gemini-2.5-flash-image"},
+                "strength": 0.75,
+                "intent": "电影感",
+                "providers": [
+                    {"id": "p1", "name": "OAI Chat", "format": "openai-chat",
+                     "base_url": "https://api.openai.com/v1", "api_key": "k1",
+                     "models": ["gpt-4o", "gpt-4o-mini"]},
+                    {"id": "p2", "name": "OAI Resp", "format": "openai-responses",
+                     "base_url": "https://api.openai.com", "api_key": "k2",
+                     "models": ["gpt-4.1", "o3", "gpt-5"]},
+                    {"id": "p3", "name": "Claude", "format": "anthropic",
+                     "base_url": "https://api.anthropic.com", "api_key": "k3",
+                     "models": ["claude-sonnet-4-5", "claude-3-7-sonnet-latest"]},
+                    {"id": "p4", "name": "Gemini", "format": "gemini",
+                     "base_url": "https://generativelanguage.googleapis.com", "api_key": "k4",
+                     "models": ["gemini-2.5-flash", "gemini-2.5-flash-image"]},
+                    {"id": "p5", "name": "Custom Relay", "format": "openai-chat",
+                     "base_url": "https://relay.example.com/v1", "api_key": "k5",
+                     "models": ["qwen-vl-max", "deepseek-chat"]},
+                ],
+            }
+            r = client.put(_auth("/api/ai/config"), json=payload)
+            assert r.status_code == 200, r.text
+            saved = r.json()
+            assert len(saved["providers"]) == 5
+            assert saved["active_llm"]["model"] == "gpt-4.1"
+
+            # 3. 验证 4 种格式在 /api/ai/chat 下的请求构造与响应解析
+            calls = []
+
+            def fake_http(url, method="GET", headers=None, payload=None, timeout=90):
+                calls.append((url, method, headers, payload))
+                if url.endswith("/responses"):
+                    return {"output_text": "resp-ok"}
+                if url.endswith("/chat/completions"):
+                    return {"choices": [{"message": {"content": "chat-ok"}}]}
+                if url.endswith("/messages"):
+                    return {"content": [{"type": "text", "text": "anth-ok"}]}
+                if ":generateContent" in url:
+                    return {"candidates": [{"content": {"parts": [{"text": "gem-ok"}]}}]}
+                raise AssertionError(f"unexpected url: {url}")
+
+            ai_providers._http_json = fake_http
+            msgs = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                ]},
+            ]
+
+            r1 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "p1", "model": "gpt-4o"})
+            assert r1.status_code == 200 and r1.json()["text"] == "chat-ok"
+            assert calls[-1][0] == "https://api.openai.com/v1/chat/completions"
+
+            r2 = _post_json("/api/ai/chat", {"messages": msgs})  # 默认 active_llm -> p2 (openai-responses)
+            assert r2.status_code == 200 and r2.json()["text"] == "resp-ok"
+            assert calls[-1][0] == "https://api.openai.com/v1/responses"
+            assert calls[-1][3]["instructions"] == "sys"
+            assert calls[-1][3]["input"][0]["content"][1]["type"] == "input_image"
+
+            r3 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "p3", "model": "claude-sonnet-4-5"})
+            assert r3.status_code == 200 and r3.json()["text"] == "anth-ok"
+            assert calls[-1][0] == "https://api.anthropic.com/v1/messages"
+            assert calls[-1][2]["x-api-key"] == "k3"
+            assert calls[-1][3]["messages"][0]["content"][1]["type"] == "image"
+
+            r4 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "p4", "model": "gemini-2.5-flash"})
+            assert r4.status_code == 200 and r4.json()["text"] == "gem-ok"
+            assert calls[-1][0] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            assert calls[-1][2]["x-goog-api-key"] == "k4"
+            assert calls[-1][3]["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/jpeg"
+        finally:
+            ai_providers.config_path = orig_path_fn
+            ai_providers._http_json = orig_http_json
+
+
 # ======================================================================
 CASES = [test_meta_and_auth, test_open_and_meta_width_height, test_open_bad_file,
          test_save_bitwise_parity_with_core, test_save_default_params_short_path,
@@ -848,6 +944,7 @@ CASES = [test_meta_and_auth, test_open_and_meta_width_height, test_open_bad_file
          test_stamp_brush_and_undo, test_crop_and_rotate, test_histogram,
          test_auto_rule, test_pick, test_defaults,
          test_open_upload_and_render_download, test_ai_endpoints_with_mock,
+         test_ai_config_json_and_multiprovider,
          test_ai_mask_requires_image, test_ai_mask_save_parity,
          test_library_multi_image, test_ai_mask_local_engine,
          test_depth_relight_real_model, test_color_match,

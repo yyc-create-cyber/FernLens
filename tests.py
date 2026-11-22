@@ -499,32 +499,73 @@ def test_ai_mask():
     check("AI 蒙版:90° 旋转网格零丢失且维度转置",
           int(after) == int(before) and (m3.grid_w, m3.grid_h) == (3, 4))
 
-    # ---- auto 层：配置解析 ----
+    # ---- auto 层：api.json 配置解析与多协议支持（不再读取环境变量）----
 
-    import os
-    envs = ("FERNLENS_AI_BASE_URL", "FERNLENS_AI_KEY", "FERNLENS_AI_MODEL",
-            "PHOTOLAB_AI_BASE_URL", "PHOTOLAB_AI_KEY", "PHOTOLAB_AI_MODEL")
-    saved = {k: os.environ.get(k) for k in envs}
-    try:
-        for k in envs:
-            os.environ.pop(k, None)
-        check("AI 配置:未配置返回 None", auto.resolve_config() is None)
-        check("AI 配置:UI 传入优先",
-              auto.resolve_config({"base_url": "http://x/v1/", "api_key": "k",
-                                   "model": "m"}) == ("http://x/v1", "k", "m"))
-        os.environ.update({"FERNLENS_AI_BASE_URL": "http://env", "FERNLENS_AI_KEY": "ek",
-                           "FERNLENS_AI_MODEL": "em"})
-        check("AI 配置:环境变量后备", auto.resolve_config(None) == ("http://env", "ek", "em"))
-        check("AI 配置:UI 传入覆盖环境变量",
-              auto.resolve_config({"base_url": "http://x", "api_key": "k",
-                                   "model": "m"}) == ("http://x", "k", "m"))
-        check("AI 配置:旧入口等价", auto.resolve_candidates() == [("http://env", "ek", "em")])
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+    import json
+    import tempfile
+    import ai_providers
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "api.json")
+        # 1. 不存在时自动创建 api.json
+        created = ai_providers.ensure_config_file(cfg_path)
+        check("AI 配置:自动创建 api.json",
+              os.path.isfile(cfg_path) and created["providers"] == [])
+        check("AI 配置:未配置返回 None", auto.resolve_config(path=cfg_path) is None)
+
+        # 2. 不再从环境变量读取
+        os.environ["FERNLENS_AI_BASE_URL"] = "http://env-should-be-ignored"
+        os.environ["FERNLENS_AI_KEY"] = "ek"
+        os.environ["FERNLENS_AI_MODEL"] = "em"
+        try:
+            check("AI 配置:忽略环境变量", auto.resolve_config(path=cfg_path) is None)
+        finally:
+            os.environ.pop("FERNLENS_AI_BASE_URL", None)
+            os.environ.pop("FERNLENS_AI_KEY", None)
+            os.environ.pop("FERNLENS_AI_MODEL", None)
+
+        # 3. 写入多协议、多接口、多模型配置
+        saved = ai_providers.save_config({
+            "active_llm": {"provider_id": "p_resp", "model": "gpt-4.1"},
+            "active_image": {"provider_id": "p_gem", "model": "gemini-2.5-flash-image"},
+            "providers": [
+                {
+                    "id": "p_chat", "name": "Chat", "format": "openai-chat",
+                    "base_url": "https://api.openai.com/v1", "api_key": "sk-1",
+                    "models": ["gpt-4o", "gpt-4o-mini"],
+                },
+                {
+                    "id": "p_resp", "name": "Resp", "format": "openai-responses",
+                    "base_url": "https://api.openai.com/v1", "api_key": "sk-2",
+                    "models": ["gpt-4.1", "o3", "gpt-5"],
+                },
+                {
+                    "id": "p_anth", "name": "Claude", "format": "anthropic",
+                    "base_url": "https://api.anthropic.com", "api_key": "sk-ant",
+                    "models": ["claude-sonnet-4-5", "claude-3-7-sonnet-latest"],
+                },
+                {
+                    "id": "p_gem", "name": "Gemini", "format": "gemini",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta", "api_key": "AIza-1",
+                    "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-image"],
+                },
+            ],
+        }, path=cfg_path)
+        check("AI 配置:保存4种格式与多模型",
+              len(saved["providers"]) == 4 and len(ai_providers.list_candidates(cfg_path)) == 10)
+        ep_llm = auto.resolve_config(path=cfg_path)
+        check("AI 配置:解析 active_llm",
+              ep_llm is not None and ep_llm["format"] == "openai-responses" and ep_llm["model"] == "gpt-4.1")
+        ep_img = ai_providers.resolve_endpoint(role="image", path=cfg_path)
+        check("AI 配置:解析 active_image",
+              ep_img is not None and ep_img["format"] == "gemini" and ep_img["model"] == "gemini-2.5-flash-image")
+        ep_override = auto.resolve_config({"base_url": "http://x/v1/", "api_key": "k",
+                                           "model": "m", "format": "anthropic"}, path=cfg_path)
+        check("AI 配置:显式覆盖优先",
+              ep_override is not None and ep_override["base_url"] == "http://x/v1"
+              and ep_override["format"] == "anthropic")
+        raw_json = json.load(open(cfg_path, "r", encoding="utf-8"))
+        check("AI 配置:api.json 磁盘可读", len(raw_json["providers"]) == 4)
 
 
 def test_mask_cache():

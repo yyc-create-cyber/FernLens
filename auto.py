@@ -8,9 +8,8 @@
 
 AI 蒙版不走这里：蒙版识别只保留本地像素级引擎（见 segment.py）。
 
-端点为任意 OpenAI 兼容 chat/completions 服务，配置解析顺序：
-    1. 前端「AI 设置」界面传入的 {base_url, api_key, model}
-    2. 环境变量 FERNLENS_AI_BASE_URL / FERNLENS_AI_KEY / FERNLENS_AI_MODEL
+端点支持 OpenAI Chat、OpenAI Responses、Anthropic、Gemini 四种格式，
+配置统一读写程序目录下的 `api.json`（不再读写环境变量）。
 
 两个版本都只产出参数/网格数据，渲染仍由 core 流水线完成，便于统一钳制与撤销。
 """
@@ -19,12 +18,11 @@ from __future__ import annotations
 import base64
 import json
 import math
-import os
 import re
-import urllib.request
 
 import numpy as np
 
+import ai_providers
 import core
 
 # 应用到 Adjustments 的标量字段及其合法范围
@@ -124,77 +122,38 @@ def suggest_rule(rgb8: np.ndarray) -> dict:
 
 
 # ======================================================================
-# 2. AI 端点配置 / 请求 / 解析
+# 2. AI 端点配置 / 请求 / 解析（统一读写 api.json）
 # ======================================================================
 
-def resolve_config(cfg: dict | None = None) -> tuple | None:
-    """返回 (baseUrl, apiKey, model)；未配置返回 None。
+def resolve_config(cfg: dict | None = None, path: str | None = None) -> dict | None:
+    """返回 {provider_id, name, format, base_url, api_key, model}；未配置返回 None。
 
-    优先级：前端「AI 设置」传入的字典 > 环境变量
-    FERNLENS_AI_BASE_URL / FERNLENS_AI_KEY / FERNLENS_AI_MODEL（兼容旧 PHOTOLAB_AI_*）。
+    配置来源：请求显式传入的覆盖字典，或程序目录下的 `api.json`（不再读取环境变量）。
     """
-    c = cfg or {}
-    base = str(c.get("base_url") or "").rstrip("/")
-    key = str(c.get("api_key") or "")
-    model = str(c.get("model") or "")
-    if not (base and key and model):
-        base = (os.environ.get("FERNLENS_AI_BASE_URL") or os.environ.get("PHOTOLAB_AI_BASE_URL", "")).rstrip("/")
-        key = os.environ.get("FERNLENS_AI_KEY") or os.environ.get("PHOTOLAB_AI_KEY", "")
-        model = os.environ.get("FERNLENS_AI_MODEL") or os.environ.get("PHOTOLAB_AI_MODEL", "")
-    if base and key and model:
-        return base, key, model
-    return None
+    return ai_providers.resolve_endpoint(cfg, role="llm", path=path)
 
 
-def resolve_candidates() -> list:
-    """旧版 UI 兼容入口：环境变量配置的单一端点（可能为空列表）。"""
-    cfg = resolve_config()
-    return [cfg] if cfg else []
+def resolve_candidates(path: str | None = None) -> list:
+    """返回 api.json 中全部已就绪的 (provider, model) 候选列表。"""
+    return ai_providers.list_candidates(path=path)
 
 
-def fetch_models(base: str, key: str, timeout: int = 8) -> list:
-    """GET {base}/models（OpenAI 兼容），返回模型 id 列表；失败抛异常。"""
-    req = urllib.request.Request(
-        base + "/models", headers={"Authorization": "Bearer " + key})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read())
-    return [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+def fetch_models(base: str, key: str, timeout: int = 12,
+                 fmt: str = ai_providers.FORMAT_OPENAI_CHAT) -> list:
+    """根据接口格式获取可用模型 id 列表；失败抛异常。"""
+    return ai_providers.fetch_models(fmt=fmt, base_url=base, api_key=key, timeout=timeout)
 
 
-def _chat(base: str, key: str, model: str, messages: list,
+def _chat(ep: dict, messages: list,
           timeout: int = 90, max_tokens: int = 2000,
           temperature: float = 0.3) -> str:
-    """POST chat/completions，返回拼接后的文本内容。HTTP 错误带响应体消息。"""
-    body = {"model": model, "messages": messages, "temperature": temperature,
-            "max_tokens": max_tokens}
-    req = urllib.request.Request(
-        base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": "Bearer " + key,
-                 "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-    except Exception as exc:
-        detail = ""
-        if hasattr(exc, "read"):                     # HTTPError 带响应体
-            try:
-                err = json.loads(exc.read().decode()).get("error", {})
-                detail = err.get("message", "") if isinstance(err, dict) else str(err)
-            except Exception:
-                pass
-        raise RuntimeError(f"{exc}{('：' + detail) if detail else ''}") from exc
-    content = data["choices"][0]["message"]["content"]
-    if isinstance(content, list):
-        # 部分实现把 content 拆成多段（{"type": "text", "text": ...}）
-        content = "".join(part.get("text", "")
-                          for part in content if isinstance(part, dict))
-    return str(content or "")
+    """多协议对话调用入口（openai-chat / openai-responses / anthropic / gemini）。"""
+    return ai_providers.chat_completion(
+        ep, messages, timeout=timeout, max_tokens=max_tokens, temperature=temperature)
 
 
 def _no_config_error() -> RuntimeError:
-    return RuntimeError("未配置 AI 模型：请在顶栏「AI 设置」中填写 URL / API Key / "
-                        "模型 ID（OpenAI 兼容接口 + 视觉模型）")
+    return RuntimeError("未配置 AI 模型：请在顶栏「AI 接口管理」中添加接口并选择可用模型（配置保存在 api.json）")
 
 
 def _extract_json(text: str) -> dict:
@@ -408,18 +367,18 @@ def suggest_ai(rgb8: np.ndarray, config: dict | None = None,
                strength: float = AI_DEFAULT_STRENGTH) -> tuple:
     """AI 精修：返回 (参数字典, 说明, 使用的模型描述)。
 
-    config 为前端「AI 设置」传入的 {base_url, api_key, model}，缺省回退
-    环境变量；两者都没有时抛 RuntimeError。intent 是用户填写的精修要求
-    （如「暖调黄昏电影感」），为空时由模型自行判断风格。strength 统一缩放
-    模型给出的幅度（默认 0.6），越小越克制。
+    config 可传入覆盖配置或 {provider_id, model}，缺省从 api.json 读取；
+    未配置时抛 RuntimeError。intent 是用户填写的精修要求，为空时由模型自行判断风格。
     """
-    cfg = resolve_config(config)
-    if cfg is None:
+    ep = resolve_config(config)
+    if ep is None:
         raise _no_config_error()
-    base, key, model = cfg
+    model = ep["model"]
+    base = ep["base_url"]
+    fmt = ep["format"]
     messages = _build_messages(rgb8, intent)
     try:
-        text = _chat(base, key, model, messages, timeout=timeout)
+        text = _chat(ep, messages, timeout=timeout)
         raw = _extract_json(text)
     except ValueError as exc:
         raise RuntimeError(f"{model}: {exc}") from exc
@@ -427,7 +386,7 @@ def suggest_ai(rgb8: np.ndarray, config: dict | None = None,
     params = sanitize_ai_params(raw, strength)
     if not params:
         raise RuntimeError(f"{model}: 返回参数为空")
-    return params, note, f"{model}@{base}"
+    return params, note, f"{model} ({fmt})@{base}"
 
 
 # ======================================================================

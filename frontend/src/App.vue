@@ -33,7 +33,7 @@ import {
   exitMaskEdit, toggleMaskOverlay, maskOverlayVisible, setActiveTab,
   confirmPolygonMask, cancelPolygonDrawing, undoPolygonPoint,
   openFiles, openPaths,
-  initLibrary, openAiSettings, openAiStudio, openPrefs, openAiChat, aiConfigured,
+  initLibrary, initAiConfig, openAiSettings, openAiStudio, openPrefs, openAiChat, aiConfigured,
   rotateLinearMask, refreshLocalAI,
   undoHistory, redoHistory,
 } from '@/stores/editor'
@@ -270,6 +270,7 @@ onMounted(() => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('keyup', onKeyUp)
   void initLibrary()
+  void initAiConfig()
   void refreshLocalAI()
 })
 onBeforeUnmount(() => {
@@ -565,19 +566,25 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-/* Soft ambient blue layer behind the frosted-glass topbar & sidebar in light/dark themes */
+/* Rich ambient blue-cyan layer behind the frosted-glass topbar, sidebar & statusbar */
 :global(:root[data-theme="light"]) .app {
   background:
-    radial-gradient(650px 180px at 88% 4%, rgba(56, 189, 248, 0.24), transparent 72%),
-    radial-gradient(480px 360px at 94% 62%, rgba(96, 165, 250, 0.22), transparent 74%),
-    radial-gradient(520px 140px at 20% 0%, rgba(147, 197, 253, 0.24), transparent 70%),
+    radial-gradient(560px 140px at 14% 0%, rgba(56, 189, 248, 0.38), transparent 70%),
+    radial-gradient(620px 160px at 56% 0%, rgba(125, 211, 252, 0.32), transparent 72%),
+    radial-gradient(540px 220px at 92% 6%, rgba(59, 130, 246, 0.34), transparent 72%),
+    radial-gradient(440px 380px at 94% 46%, rgba(56, 189, 248, 0.28), transparent 72%),
+    radial-gradient(460px 340px at 90% 88%, rgba(96, 165, 250, 0.32), transparent 72%),
+    radial-gradient(520px 120px at 50% 100%, rgba(147, 197, 253, 0.28), transparent 72%),
     #ffffff;
 }
 :global(:root[data-theme="dark"]) .app {
   background:
-    radial-gradient(650px 180px at 86% 4%, rgba(30, 64, 175, 0.34), transparent 72%),
-    radial-gradient(500px 380px at 94% 65%, rgba(29, 78, 216, 0.26), transparent 74%),
-    radial-gradient(520px 140px at 20% 0%, rgba(37, 99, 235, 0.22), transparent 70%),
+    radial-gradient(560px 140px at 14% 0%, rgba(37, 99, 235, 0.42), transparent 70%),
+    radial-gradient(620px 160px at 56% 0%, rgba(14, 165, 233, 0.30), transparent 72%),
+    radial-gradient(540px 220px at 92% 6%, rgba(29, 78, 216, 0.46), transparent 72%),
+    radial-gradient(440px 380px at 94% 46%, rgba(30, 64, 175, 0.38), transparent 72%),
+    radial-gradient(460px 340px at 90% 88%, rgba(37, 99, 235, 0.34), transparent 72%),
+    radial-gradient(520px 120px at 50% 100%, rgba(29, 78, 216, 0.28), transparent 72%),
     #000000;
 }
 
@@ -593,7 +600,7 @@ onBeforeUnmount(() => {
   background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--glass-border);
   z-index: 4;
   box-shadow: var(--glass-shadow);
 }
@@ -706,7 +713,7 @@ onBeforeUnmount(() => {
   background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   z-index: 2;
 }

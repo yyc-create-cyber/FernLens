@@ -172,7 +172,7 @@ function undoMatch(): void {
 </script>
 
 <template>
-  <aside v-if="store.aiStudioOpen" class="studio-drawer glass-surface" role="dialog">
+  <aside v-if="store.aiStudioOpen" class="studio-drawer glass-modal-surface" role="dialog">
     <header class="studio-head">
       <div class="studio-title-wrap">
         <Icon name="layers" :size="16" />
@@ -478,8 +478,8 @@ function undoMatch(): void {
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  border: 1px solid var(--line-2);
-  box-shadow: var(--glass-shadow);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-modal-shadow);
   overflow: hidden;
 }
 .studio-head {

@@ -44,6 +44,7 @@ from core import (Adjustments, CancelledError, GRADING_RANGES, HIST_BINS,
                   linear_histograms, norm_rect_px, process_linear,
                   remap_mask_geometry, remap_masks_rot90, rgb8_to_linear_mt,
                   rotate90, sample_patch, stamp_brush)
+import ai_providers
 import core
 import auto
 import segment
@@ -965,18 +966,27 @@ class PickReq(BaseModel):
 
 
 class AiConfig(BaseModel):
-    """前端「AI 设置」传入的 OpenAI 兼容端点配置。"""
+    """前端「AI 接口管理」传入的端点配置（支持 4 种协议格式）。"""
+    format: str = ai_providers.FORMAT_OPENAI_CHAT
     base_url: str = ""
     api_key: str = ""
     model: str = ""
 
     def dict_plain(self) -> dict:
-        return {"base_url": self.base_url, "api_key": self.api_key,
-                "model": self.model}
+        return {"format": self.format, "base_url": self.base_url,
+                "api_key": self.api_key, "model": self.model}
 
 
 class AiTestReq(BaseModel):
     config: AiConfig = AiConfig()
+
+
+class AiChatReq(BaseModel):
+    messages: list = []
+    provider_id: str = ""
+    model: str = ""
+    temperature: float = 0.7
+    max_tokens: int = 2048
 
 
 class AiMaskReq(BaseModel):
@@ -1236,10 +1246,12 @@ def api_auto(req: dict, _=Depends(_auth)):
         d = auto.suggest_rule(doc.source)
         return {"adjustments": d or {}, "note": "", "model": "rule"}
     config = _ai_config_from(req.get("config"))
-    intent = str(req.get("intent") or "").strip()[:600]
-    # 强度：0..1，缺省用 auto 里的默认值（0.6）——模型数值再大也落到克制范围
+    saved_cfg = ai_providers.load_config()
+    intent = str(req.get("intent") if req.get("intent") is not None else saved_cfg.get("intent", "")).strip()[:600]
+    # 强度：0..1，缺省用 api.json 或 auto 默认值（0.6）——模型数值再大也落到克制范围
+    raw_strength = req.get("strength") if req.get("strength") is not None else saved_cfg.get("strength")
     try:
-        strength = float(req.get("strength"))
+        strength = float(raw_strength)
     except (TypeError, ValueError):
         strength = auto.AI_DEFAULT_STRENGTH
     strength = max(0.0, min(1.0, strength))
@@ -1252,26 +1264,102 @@ def api_auto(req: dict, _=Depends(_auth)):
 
 
 def _ai_config_from(raw) -> dict | None:
-    """请求体里的 config 字段 -> auto.resolve_config 接受的 dict（可缺省）。"""
+    """请求体里的 config 字段 -> ai_providers.resolve_endpoint 接受的 dict（可缺省）。"""
     if isinstance(raw, dict):
-        return {"base_url": raw.get("base_url") or "",
-                "api_key": raw.get("api_key") or "",
-                "model": raw.get("model") or ""}
+        return {
+            "provider_id": raw.get("provider_id") or raw.get("providerId") or "",
+            "format": raw.get("format") or "",
+            "base_url": raw.get("base_url") or raw.get("baseUrl") or "",
+            "api_key": raw.get("api_key") or raw.get("apiKey") or "",
+            "model": raw.get("model") or "",
+        }
     return None
+
+
+@app.get("/api/ai/config")
+def api_ai_config_get(_=Depends(_auth)):
+    """读取程序目录 api.json 配置（不存在则自动创建）。"""
+    return ai_providers.load_config()
+
+
+@app.put("/api/ai/config")
+def api_ai_config_put(req: dict, _=Depends(_auth)):
+    """保存多接口、多模型配置到 api.json。"""
+    return ai_providers.save_config(req)
 
 
 @app.post("/api/ai/test")
 def api_ai_test(req: AiTestReq, _=Depends(_auth)):
-    """测试 AI 端点连通性：GET {base}/models，返回可用模型 id 列表。"""
+    """测试 AI 端点连通性并拉取可用模型列表（支持 4 种协议格式）。"""
     c = req.config
     base = c.base_url.strip().rstrip("/")
-    if not (base and c.api_key.strip()):
+    key = c.api_key.strip()
+    fmt = ai_providers.normalize_format(c.format)
+    if not (base and key):
         raise HTTPException(status_code=400, detail="请填写 URL 与 API Key")
     try:
-        models = auto.fetch_models(base, c.api_key.strip())
+        if fmt == ai_providers.FORMAT_OPENAI_CHAT:
+            models = auto.fetch_models(base, key)
+        else:
+            models = ai_providers.fetch_models(fmt, base, key)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"连接失败：{exc}")
     return {"ok": True, "models": models}
+
+
+@app.post("/api/ai/chat")
+def api_ai_chat(req: AiChatReq, _=Depends(_auth)):
+    """多模态对话 / 调色参数生成（统一经由 api.json 适配 4 种协议，避免前端 CORS）。"""
+    override = {"provider_id": req.provider_id, "model": req.model} if (req.provider_id or req.model) else None
+    ep = ai_providers.resolve_endpoint(override, role="llm")
+    if ep is None:
+        raise HTTPException(status_code=400, detail="未配置对话模型：请在「AI 接口管理」中添加接口并选择模型")
+    try:
+        text = ai_providers.chat_completion(
+            ep,
+            req.messages,
+            temperature=float(req.temperature),
+            max_tokens=int(req.max_tokens),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if not text.strip():
+        raise HTTPException(status_code=502, detail="AI 没有返回文本内容")
+    return {
+        "text": text,
+        "model": ep["model"],
+        "format": ep["format"],
+        "provider_id": ep["provider_id"],
+    }
+
+
+@app.post("/api/ai/image-edit")
+async def api_ai_image_edit(
+    prompt: str = Form(...),
+    image: UploadFile = File(...),
+    provider_id: str = Form(default=""),
+    model: str = Form(default=""),
+    size: str = Form(default=""),
+    _=Depends(_auth),
+):
+    """AI 生图 / 图像编辑（OpenAI /images/edits 或 Gemini 原生图像生成）。"""
+    override = {"provider_id": provider_id, "model": model} if (provider_id or model) else None
+    ep = ai_providers.resolve_endpoint(override, role="image")
+    if ep is None:
+        raise HTTPException(status_code=400, detail="未配置生图模型：请在「AI 接口管理」中选择默认生图模型")
+    img_bytes = await image.read()
+    mime = image.content_type or "image/jpeg"
+    try:
+        out_bytes, out_mime = ai_providers.image_edit(
+            ep, prompt, img_bytes, mime_type=mime, size=size,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return Response(
+        content=out_bytes,
+        media_type=out_mime,
+        headers={"X-Ai-Model": ep["model"], "X-Ai-Format": ep["format"]},
+    )
 
 
 @app.post("/api/mask/ai")
@@ -1495,6 +1583,7 @@ def _free_port() -> int:
 async def _startup():
     global _asyncio_loop, loop
     _asyncio_loop = asyncio.get_event_loop()
+    ai_providers.ensure_config_file()
     if loop is None:
         loop = RenderLoop(_on_frame, _on_busy, _on_error)
 
@@ -1507,6 +1596,7 @@ async def _shutdown():
 
 def main():
     global _token, loop
+    ai_providers.ensure_config_file()
     parser = argparse.ArgumentParser(description="FernLens 本地服务端")
     parser.add_argument("--port", type=int, default=0, help="监听端口（0=自动）")
     parser.add_argument("--token", default="", help="访问令牌（默认随机生成）")

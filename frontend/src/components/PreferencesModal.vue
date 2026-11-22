@@ -20,85 +20,105 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
 </script>
 
 <template>
-  <NModal
-    v-model:show="store.prefsOpen"
-    preset="card"
-    :title="t('prefs.title')"
-    style="width: min(520px, 92vw)"
-    :bordered="true"
-  >
-    <p class="prefs-sub">{{ t('prefs.subtitle') }}</p>
+  <NModal :show="store.prefsOpen" @update:show="(v: boolean) => store.prefsOpen = v">
+    <div class="prefs-modal glass-modal-surface" role="dialog" aria-modal="true">
+      <header class="prefs-head">
+        <h3>{{ t('prefs.title') }}</h3>
+        <button type="button" class="mini square" :title="t('prefs.close')" @click="closePrefs">
+          <Icon name="close" :size="12" />
+        </button>
+      </header>
+      <p class="prefs-sub">{{ t('prefs.subtitle') }}</p>
 
-    <div class="prefs-section">
-      <div class="block-title">{{ t('prefs.themeLabel') }}</div>
-      <div class="theme-grid">
-        <button
-          v-for="item in THEMES"
-          :key="item.id"
-          type="button"
-          class="theme-card"
-          :class="{ active: themeId === item.id }"
-          @click="applyTheme(item.id)"
-        >
-          <div class="theme-preview" :style="{ background: item.canvas, color: item.textColor }">
-            <div
-              class="pv-top"
-              :style="{ background: item.bar, backdropFilter: item.blur ? 'blur(8px)' : 'none' }"
-            >
-              <span class="pv-dot" :style="{ background: item.textColor }" />
-              <span class="pv-pill" :style="{ background: item.textColor }" />
-            </div>
-            <div class="pv-body">
-              <div class="pv-canvas" />
+      <div class="prefs-section">
+        <div class="block-title">{{ t('prefs.themeLabel') }}</div>
+        <div class="theme-grid">
+          <button
+            v-for="item in THEMES"
+            :key="item.id"
+            type="button"
+            class="theme-card"
+            :class="{ active: themeId === item.id }"
+            @click="applyTheme(item.id)"
+          >
+            <div class="theme-preview" :style="{ background: item.canvas, color: item.textColor }">
               <div
-                class="pv-side"
+                class="pv-top"
                 :style="{ background: item.bar, backdropFilter: item.blur ? 'blur(8px)' : 'none' }"
               >
-                <span class="pv-line" :style="{ background: item.textColor }" />
-                <span class="pv-line short" :style="{ background: item.textColor }" />
+                <span class="pv-dot" :style="{ background: item.textColor }" />
+                <span class="pv-pill" :style="{ background: item.textColor }" />
+              </div>
+              <div class="pv-body">
+                <div class="pv-canvas" />
+                <div
+                  class="pv-side"
+                  :style="{ background: item.bar, backdropFilter: item.blur ? 'blur(8px)' : 'none' }"
+                >
+                  <span class="pv-line" :style="{ background: item.textColor }" />
+                  <span class="pv-line short" :style="{ background: item.textColor }" />
+                </div>
               </div>
             </div>
-          </div>
-          <div class="theme-meta">
-            <div class="theme-name">
-              <Icon v-if="themeId === item.id" name="ai" :size="12" />
-              <span>{{ t(`prefs.theme.${item.id}.name` as any) }}</span>
+            <div class="theme-meta">
+              <div class="theme-name">
+                <Icon v-if="themeId === item.id" name="ai" :size="12" />
+                <span>{{ t(`prefs.theme.${item.id}.name` as any) }}</span>
+              </div>
+              <div class="theme-desc">{{ t(`prefs.theme.${item.id}.desc` as any) }}</div>
             </div>
-            <div class="theme-desc">{{ t(`prefs.theme.${item.id}.desc` as any) }}</div>
-          </div>
-        </button>
+          </button>
+        </div>
       </div>
-    </div>
 
-    <div class="prefs-section">
-      <div class="block-title">{{ t('prefs.langLabel') }}</div>
-      <div class="lang-row">
-        <button
-          v-for="item in LANGS"
-          :key="item.id"
-          type="button"
-          class="lang-btn"
-          :class="{ active: lang === item.id }"
-          @click="setLang(item.id)"
-        >
-          <span class="lang-badge num">{{ item.badge }}</span>
-          <span>{{ t(item.labelKey) }}</span>
-        </button>
+      <div class="prefs-section">
+        <div class="block-title">{{ t('prefs.langLabel') }}</div>
+        <div class="lang-row">
+          <button
+            v-for="item in LANGS"
+            :key="item.id"
+            type="button"
+            class="lang-btn"
+            :class="{ active: lang === item.id }"
+            @click="setLang(item.id)"
+          >
+            <span class="lang-badge num">{{ item.badge }}</span>
+            <span>{{ t(item.labelKey) }}</span>
+          </button>
+        </div>
       </div>
-    </div>
 
-    <template #footer>
       <div class="prefs-footer">
         <NButton type="primary" size="small" @click="closePrefs">{{ t('prefs.close') }}</NButton>
       </div>
-    </template>
+    </div>
   </NModal>
 </template>
 
 <style scoped>
+.prefs-modal {
+  width: min(520px, 92vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  border-radius: var(--r-3);
+  padding: 18px 20px 16px;
+}
+.prefs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.prefs-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
 .prefs-sub {
   margin: 0 0 16px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-3);
 }
 .prefs-section {

@@ -45,15 +45,15 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
         primaryColorHover: '#1d4ed8',
         primaryColorPressed: '#1e40af',
         bodyColor: '#ffffff',
-        cardColor: '#ffffff',
-        modalColor: '#f5faff',
-        popoverColor: '#ffffff',
-        inputColor: '#f1f7ff',
+        cardColor: 'rgba(236, 246, 255, 0.68)',
+        modalColor: 'rgba(236, 246, 255, 0.68)',
+        popoverColor: 'rgba(240, 248, 255, 0.74)',
+        inputColor: 'rgba(255, 255, 255, 0.66)',
         textColorBase: '#0b1220',
         textColor1: '#0b1220',
         textColor2: '#1f2937',
         textColor3: '#475569',
-        borderColor: 'rgba(37, 99, 235, 0.22)',
+        borderColor: 'rgba(37, 99, 235, 0.24)',
         dividerColor: 'rgba(37, 99, 235, 0.14)',
         borderRadius: '8px',
         fontFamily: 'Inter, "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif',
@@ -65,8 +65,8 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
         barColor: '#2563eb',
       },
       Input: {
-        color: '#ffffff',
-        colorFocus: '#ffffff',
+        color: 'rgba(255, 255, 255, 0.66)',
+        colorFocus: 'rgba(255, 255, 255, 0.88)',
         border: '1px solid rgba(37, 99, 235, 0.24)',
         borderFocus: '1px solid #2563eb',
         textColor: '#0b1220',
@@ -74,11 +74,18 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
       Select: {
         peers: {
           InternalSelection: {
-            color: '#ffffff',
+            color: 'rgba(255, 255, 255, 0.66)',
+            colorActive: 'rgba(255, 255, 255, 0.88)',
             border: '1px solid rgba(37, 99, 235, 0.24)',
             textColor: '#0b1220',
           },
+          InternalSelectMenu: {
+            color: 'rgba(240, 248, 255, 0.74)',
+          },
         },
+      },
+      Dropdown: {
+        color: 'rgba(240, 248, 255, 0.74)',
       },
     }
   }
@@ -126,15 +133,15 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
       primaryColorHover: '#93c5fd',
       primaryColorPressed: '#3b82f6',
       bodyColor: '#000000',
-      cardColor: '#081226',
-      modalColor: '#09152c',
-      popoverColor: '#0b1936',
-      inputColor: '#071224',
+      cardColor: 'rgba(11, 28, 64, 0.66)',
+      modalColor: 'rgba(11, 28, 64, 0.66)',
+      popoverColor: 'rgba(11, 28, 64, 0.72)',
+      inputColor: 'rgba(7, 18, 36, 0.62)',
       textColorBase: '#ffffff',
       textColor1: '#ffffff',
       textColor2: '#e2e8f0',
       textColor3: '#94a3b8',
-      borderColor: 'rgba(96, 165, 250, 0.22)',
+      borderColor: 'rgba(96, 165, 250, 0.24)',
       dividerColor: 'rgba(96, 165, 250, 0.14)',
       borderRadius: '8px',
       fontFamily: 'Inter, "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif',
@@ -146,11 +153,27 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
       barColor: '#60a5fa',
     },
     Input: {
-      color: '#071224',
-      colorFocus: '#0a1830',
+      color: 'rgba(7, 18, 36, 0.62)',
+      colorFocus: 'rgba(10, 24, 48, 0.80)',
       border: '1px solid rgba(96, 165, 250, 0.24)',
       borderFocus: '1px solid #60a5fa',
       textColor: '#ffffff',
+    },
+    Select: {
+      peers: {
+        InternalSelection: {
+          color: 'rgba(7, 18, 36, 0.62)',
+          colorActive: 'rgba(10, 24, 48, 0.80)',
+          border: '1px solid rgba(96, 165, 250, 0.24)',
+          textColor: '#ffffff',
+        },
+        InternalSelectMenu: {
+          color: 'rgba(11, 28, 64, 0.72)',
+        },
+      },
+    },
+    Dropdown: {
+      color: 'rgba(11, 28, 64, 0.72)',
     },
   }
 })

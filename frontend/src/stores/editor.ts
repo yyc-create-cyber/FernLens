@@ -21,18 +21,9 @@ import { tx } from '@/lib/i18n'
 
 interface Frame { bmp: ImageBitmap; rid: number }
 
-/** AI 端点配置（localStorage 持久化；服务端也支持环境变量回退）。 */
-const AI_CONFIG_KEY = 'fernlens.ai-config'
-/** 精修提示词（可选，随每次 AI 请求发送；localStorage 持久化）。 */
-const AI_INTENT_KEY = 'fernlens.ai-intent'
-
-function loadAiIntent(): string {
-  try {
-    return localStorage.getItem(AI_INTENT_KEY) || ''
-  } catch {
-    return ''
-  }
-}
+/** 旧版 localStorage 键名（仅用于首次自动迁移到 api.json，之后统一使用 api.json）。 */
+const LEGACY_AI_CONFIG_KEY = 'fernlens.ai-config'
+const LEGACY_AI_INTENT_KEY = 'fernlens.ai-intent'
 
 /** AI 调整强度取值收敛到 [AI_STRENGTH_MIN, AI_STRENGTH_MAX]，缺省用默认值。 */
 function clampStrength(v: unknown): number {
@@ -41,29 +32,53 @@ function clampStrength(v: unknown): number {
   return Math.min(api.AI_STRENGTH_MAX, Math.max(api.AI_STRENGTH_MIN, n))
 }
 
-function loadAiConfig(): AiConfig {
+function readLegacyAiConfig(): AiConfig | null {
   try {
-    const raw = JSON.parse(localStorage.getItem(AI_CONFIG_KEY) || '')
-    const str = (v: unknown): string => (typeof v === 'string' ? v : '')
-    // 旧版是单端点 + imageModel 复用：迁移成 llm / image 两套独立端点
-    if (raw && typeof raw === 'object' && raw.llm) {
-      return {
-        llm: { baseUrl: str(raw.llm.baseUrl), apiKey: str(raw.llm.apiKey),
-               model: str(raw.llm.model) },
-        image: { baseUrl: str(raw.image?.baseUrl), apiKey: str(raw.image?.apiKey),
-                 model: str(raw.image?.model) },
-        strength: clampStrength(raw.strength),
+    const rawStr = localStorage.getItem(LEGACY_AI_CONFIG_KEY)
+    const legacyIntent = (localStorage.getItem(LEGACY_AI_INTENT_KEY) || '').trim()
+    if (!rawStr && !legacyIntent) return null
+    const cfg = api.emptyAiConfig()
+    cfg.intent = legacyIntent
+    if (rawStr) {
+      const raw = JSON.parse(rawStr) as Record<string, unknown>
+      const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+      cfg.strength = clampStrength(raw?.strength)
+      const llmRaw = raw?.llm as Record<string, unknown> | undefined
+      const imgRaw = raw?.image as Record<string, unknown> | undefined
+      if (llmRaw && str(llmRaw.baseUrl) && str(llmRaw.apiKey)) {
+        const p = api.newAiProvider('openai-chat', 1)
+        p.name = '迁移对话接口'
+        p.baseUrl = str(llmRaw.baseUrl)
+        p.apiKey = str(llmRaw.apiKey)
+        const m = str(llmRaw.model)
+        if (m) {
+          p.models = [m]
+          cfg.activeLlm = { providerId: p.id, model: m }
+        }
+        cfg.providers.push(p)
+      }
+      if (imgRaw && str(imgRaw.baseUrl) && str(imgRaw.apiKey)) {
+        const base = str(imgRaw.baseUrl), key = str(imgRaw.apiKey), m = str(imgRaw.model)
+        const same = cfg.providers.find((x) => x.baseUrl === base && x.apiKey === key)
+        if (same) {
+          if (m && !same.models.includes(m)) same.models.push(m)
+          if (m) cfg.activeImage = { providerId: same.id, model: m }
+        } else {
+          const p = api.newAiProvider('openai-chat', cfg.providers.length + 1)
+          p.name = '迁移生图接口'
+          p.baseUrl = base
+          p.apiKey = key
+          if (m) {
+            p.models = [m]
+            cfg.activeImage = { providerId: p.id, model: m }
+          }
+          cfg.providers.push(p)
+        }
       }
     }
-    const baseUrl = str(raw?.baseUrl), apiKey = str(raw?.apiKey)
-    const model = str(raw?.model), imageModel = str(raw?.imageModel) || model
-    return {
-      llm: { baseUrl, apiKey, model },
-      image: imageModel ? { baseUrl, apiKey, model: imageModel } : api.emptyAiEndpoint(),
-      strength: clampStrength(raw?.strength),
-    }
+    return cfg.providers.length || cfg.intent ? cfg : null
   } catch {
-    return api.emptyAiConfig()
+    return null
   }
 }
 
@@ -126,9 +141,9 @@ const state = reactive({
   // 多图图库：每张图独立参数（imageParams），当前图 currentImageId
   library: [] as LibraryItem[],
   currentImageId: null as number | null,
-  // AI 设置（顶栏 ⚙ 打开；未配置时 AI 功能会提示先配置）
-  aiConfig: loadAiConfig(),
-  aiIntent: loadAiIntent(),
+  // AI 设置（顶栏 ⚙ 打开，持久化到程序目录 api.json）
+  aiConfig: api.emptyAiConfig(),
+  aiIntent: '',
   aiSettingsOpen: false,
   aiStudioOpen: false,
   prefsOpen: false,
@@ -205,19 +220,44 @@ export async function refreshLocalAI(): Promise<void> {
   try { state.localAI = await api.getLocalModels() } catch { state.localAI = null }
 }
 
-export function saveAiConfig(cfg: AiConfig): void {
-  state.aiConfig = { ...cfg, strength: clampStrength(cfg.strength) }
-  try { localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(state.aiConfig)) } catch { /* 忽略 */ }
+/** 从程序目录 api.json 加载 AI 接口配置；若首次升级则自动迁移旧版 localStorage 配置。 */
+export async function initAiConfig(): Promise<void> {
+  try {
+    let cfg = await api.fetchAiConfig()
+    if (cfg.providers.length === 0 && !cfg.intent) {
+      const legacy = readLegacyAiConfig()
+      if (legacy) {
+        cfg = await api.saveAiConfigFile(legacy)
+        try {
+          localStorage.removeItem(LEGACY_AI_CONFIG_KEY)
+          localStorage.removeItem(LEGACY_AI_INTENT_KEY)
+        } catch { /* ignore */ }
+      }
+    }
+    state.aiConfig = cfg
+    state.aiIntent = cfg.intent
+  } catch { /* 服务端未就绪时忽略 */ }
 }
 
-/** 保存精修提示词（空字符串 = 由模型自选风格）。 */
-export function saveAiIntent(intent: string): void {
-  state.aiIntent = intent.trim()
-  try { localStorage.setItem(AI_INTENT_KEY, state.aiIntent) } catch { /* 忽略 */ }
+export async function saveAiConfig(cfg: AiConfig): Promise<void> {
+  const payload = api.cloneAiConfig(cfg)
+  payload.strength = clampStrength(payload.strength)
+  payload.intent = payload.intent.trim()
+  const saved = await api.saveAiConfigFile(payload)
+  state.aiConfig = saved
+  state.aiIntent = saved.intent
+}
+
+/** 保存精修提示词（空字符串 = 由模型自选风格），同步写入 api.json。 */
+export async function saveAiIntent(intent: string): Promise<void> {
+  const next = api.cloneAiConfig(state.aiConfig)
+  next.intent = intent.trim()
+  await saveAiConfig(next)
 }
 
 export function openAiSettings(): void {
   state.aiSettingsOpen = true
+  void initAiConfig()
   void refreshLocalAI()
 }
 
@@ -922,7 +962,7 @@ export async function autoRule(): Promise<void> {
 
 export async function autoAI(): Promise<void> {
   if (!aiConfigured()) {
-    state.status = '未配置 AI 模型：请在「AI 设置」中填写 URL / API Key / 模型 ID'
+    state.status = '未配置 AI 模型：请在「AI 接口管理」中添加接口并选择模型'
     openAiSettings()
     return
   }

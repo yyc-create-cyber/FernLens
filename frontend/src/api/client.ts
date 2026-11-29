@@ -2,7 +2,7 @@
  *  - backend/token 来自页面 URL 参数（Electron 以 ?backend=http://127.0.0.1:PORT&token=xx 打开）；
  *    缺省 = 同源（开发模式走 vite 代理）。
  */
-import type { Adjustments, AiMaskTarget, MaskState } from './types'
+import type { Adjustments, AiMaskOp, AiMaskTarget, MaskState } from './types'
 
 const qs = new URLSearchParams(location.search)
 export const backendBase = (qs.get('backend') ?? '').replace(/\/+$/, '')
@@ -162,49 +162,102 @@ export const rotateGeometry = (clockwise: boolean, masks: MaskState[]) =>
 export const pickAt = (x: number, y: number, patch = 5) =>
   post<PickResult>('/api/pick', { x, y, patch })
 
-export type AiApiFormat = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini'
+export type AiApiFormat =
+  | 'openai-chat'
+  | 'openai-responses'
+  | 'anthropic'
+  | 'gemini'
+  | 'openai-image'
+  | 'volcengine-image'
+  | 'dashscope-image'
+
+export type AiProviderKind = 'llm' | 'image' | 'both'
+export type ThinkingEffort = '' | 'off' | 'low' | 'medium' | 'high' | 'max'
+
+export interface AiProviderSettings {
+  temperature?: number | null
+  maxTokens?: number | null
+  topP?: number | null
+  timeout?: number | null
+  thinkingEffort?: ThinkingEffort
+  thinkingBudget?: number | null
+  systemPrompt?: string
+  size?: string
+  quality?: string
+  aspectRatio?: string
+  outputFormat?: string
+}
 
 export const AI_FORMAT_META: Record<AiApiFormat, {
   label: string
   shortLabel: string
   defaultUrl: string
   modelHint: string
+  roles: ('llm' | 'image')[]
 }> = {
   'openai-chat': {
     label: 'OpenAI Chat (/chat/completions)',
     shortLabel: 'OpenAI Chat',
     defaultUrl: 'https://api.openai.com/v1',
-    modelHint: 'gpt-4o / qwen-vl-max / deepseek-chat',
+    modelHint: 'gpt-4o / deepseek-chat / qwen-vl-max',
+    roles: ['llm', 'image'],
   },
   'openai-responses': {
     label: 'OpenAI Responses (/responses)',
     shortLabel: 'OpenAI Responses',
     defaultUrl: 'https://api.openai.com/v1',
     modelHint: 'gpt-4.1 / gpt-5 / o3',
+    roles: ['llm'],
   },
   'anthropic': {
     label: 'Anthropic (/v1/messages)',
     shortLabel: 'Anthropic',
     defaultUrl: 'https://api.anthropic.com',
     modelHint: 'claude-sonnet-4-5 / claude-3-7-sonnet-latest',
+    roles: ['llm', 'image'],
   },
   'gemini': {
     label: 'Google Gemini (generateContent)',
     shortLabel: 'Gemini',
     defaultUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    modelHint: 'gemini-2.5-flash / gemini-2.5-pro',
+    modelHint: 'gemini-2.5-flash / gemini-2.5-flash-image-preview',
+    roles: ['llm', 'image'],
+  },
+  'openai-image': {
+    label: 'OpenAI Images (/images/edits)',
+    shortLabel: 'OpenAI Image',
+    defaultUrl: 'https://api.openai.com/v1',
+    modelHint: 'gpt-image-1 / dall-e-2 / dall-e-3',
+    roles: ['image'],
+  },
+  'volcengine-image': {
+    label: '字节跳动火山方舟 (/images/generations)',
+    shortLabel: 'Volcengine',
+    defaultUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    modelHint: 'doubao-seededit-3-0-i2i-250628 / doubao-seedream-4-0-250828',
+    roles: ['image'],
+  },
+  'dashscope-image': {
+    label: '通义百炼生图 (DashScope Multimodal / Wanx)',
+    shortLabel: 'DashScope',
+    defaultUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    modelHint: 'qwen-image-edit / wanx2.1-imageedit',
+    roles: ['image'],
   },
 }
 
 export interface AiProvider {
   id: string
   name: string
+  kind: AiProviderKind
+  preset: string
   format: AiApiFormat
   baseUrl: string
   apiKey: string
   models: string[]
   availableModels: string[]
   enabled: boolean
+  settings: AiProviderSettings
 }
 
 export interface AiModelRef {
@@ -228,17 +281,25 @@ export const AI_STRENGTH_DEFAULT = 0.6
 export const AI_STRENGTH_MIN = 0.2
 export const AI_STRENGTH_MAX = 1
 
-export function newAiProvider(format: AiApiFormat = 'openai-chat', index = 1): AiProvider {
+export function newAiProvider(
+  format: AiApiFormat = 'openai-chat',
+  index = 1,
+  kind: AiProviderKind = 'llm',
+  preset = 'custom',
+): AiProvider {
   const id = `prov_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   return {
     id,
     name: `${AI_FORMAT_META[format].shortLabel} #${index}`,
+    kind,
+    preset,
     format,
-    baseUrl: AI_FORMAT_META[format].defaultUrl,
+    baseUrl: preset === 'custom' ? '' : AI_FORMAT_META[format].defaultUrl,
     apiKey: '',
     models: [],
     availableModels: [],
     enabled: true,
+    settings: {},
   }
 }
 
@@ -251,14 +312,19 @@ export const emptyAiConfig = (): AiConfig => ({
   intent: '',
 })
 
+export function cloneAiProvider(p: AiProvider): AiProvider {
+  return {
+    ...p,
+    models: [...p.models],
+    availableModels: [...p.availableModels],
+    settings: { ...(p.settings || {}) },
+  }
+}
+
 export function cloneAiConfig(c: AiConfig): AiConfig {
   return {
     version: c.version || 2,
-    providers: c.providers.map((p) => ({
-      ...p,
-      models: [...p.models],
-      availableModels: [...p.availableModels],
-    })),
+    providers: c.providers.map((p) => cloneAiProvider(p)),
     activeLlm: { ...c.activeLlm },
     activeImage: { ...c.activeImage },
     strength: c.strength,
@@ -271,7 +337,74 @@ function normalizeFormat(raw: unknown): AiApiFormat {
   if (s === 'openai-responses' || s === 'responses') return 'openai-responses'
   if (s === 'anthropic' || s === 'claude') return 'anthropic'
   if (s === 'gemini' || s === 'google') return 'gemini'
+  if (s === 'openai-image' || s === 'openai_image' || s === 'images' || s === 'dalle') return 'openai-image'
+  if (s === 'volcengine-image' || s === 'volcengine_image' || s === 'volcengine' || s === 'bytedance' || s === 'ark') {
+    return 'volcengine-image'
+  }
+  if (s === 'dashscope-image' || s === 'dashscope_image' || s === 'dashscope' || s === 'qwen-image' || s === 'wanx') {
+    return 'dashscope-image'
+  }
   return 'openai-chat'
+}
+
+function normalizeKind(raw: unknown): AiProviderKind {
+  const s = String(raw ?? '').trim().toLowerCase()
+  if (s === 'llm' || s === 'chat' || s === 'text' || s === 'language') return 'llm'
+  if (s === 'image' || s === 'img' || s === 'image-gen') return 'image'
+  return 'both'
+}
+
+function fromServerSettings(raw: unknown): AiProviderSettings {
+  if (!raw || typeof raw !== 'object') return {}
+  const o = raw as Record<string, unknown>
+  const out: AiProviderSettings = {}
+  const num = (v: unknown): number | null => {
+    if (v === null || v === undefined || v === '') return null
+    const n = Number(v)
+    return Number.isFinite(n) ? n : null
+  }
+  const t = num(o.temperature)
+  if (t !== null) out.temperature = t
+  const mt = num(o.max_tokens ?? o.maxTokens)
+  if (mt !== null) out.maxTokens = mt
+  const tp = num(o.top_p ?? o.topP)
+  if (tp !== null) out.topP = tp
+  const to = num(o.timeout)
+  if (to !== null) out.timeout = to
+  const te = String(o.thinking_effort ?? o.thinkingEffort ?? '').trim().toLowerCase()
+  if (te === 'off' || te === 'low' || te === 'medium' || te === 'high' || te === 'max') {
+    out.thinkingEffort = te
+  }
+  const tb = num(o.thinking_budget ?? o.thinkingBudget)
+  if (tb !== null) out.thinkingBudget = tb
+  const sp = String(o.system_prompt ?? o.systemPrompt ?? '').trim()
+  if (sp) out.systemPrompt = sp
+  const sz = String(o.size ?? '').trim()
+  if (sz) out.size = sz
+  const q = String(o.quality ?? '').trim()
+  if (q) out.quality = q
+  const ar = String(o.aspect_ratio ?? o.aspectRatio ?? '').trim()
+  if (ar) out.aspectRatio = ar
+  const ofmt = String(o.output_format ?? o.outputFormat ?? '').trim()
+  if (ofmt) out.outputFormat = ofmt
+  return out
+}
+
+function toServerSettings(s: AiProviderSettings | undefined): Record<string, unknown> {
+  if (!s) return {}
+  const out: Record<string, unknown> = {}
+  if (s.temperature !== null && s.temperature !== undefined) out.temperature = s.temperature
+  if (s.maxTokens !== null && s.maxTokens !== undefined) out.max_tokens = s.maxTokens
+  if (s.topP !== null && s.topP !== undefined) out.top_p = s.topP
+  if (s.timeout !== null && s.timeout !== undefined) out.timeout = s.timeout
+  if (s.thinkingEffort) out.thinking_effort = s.thinkingEffort
+  if (s.thinkingBudget !== null && s.thinkingBudget !== undefined) out.thinking_budget = s.thinkingBudget
+  if (s.systemPrompt?.trim()) out.system_prompt = s.systemPrompt.trim()
+  if (s.size?.trim()) out.size = s.size.trim()
+  if (s.quality?.trim()) out.quality = s.quality.trim()
+  if (s.aspectRatio?.trim()) out.aspect_ratio = s.aspectRatio.trim()
+  if (s.outputFormat?.trim()) out.output_format = s.outputFormat.trim()
+  return out
 }
 
 function fromServerConfig(raw: Record<string, unknown>): AiConfig {
@@ -281,6 +414,8 @@ function fromServerConfig(raw: Record<string, unknown>): AiConfig {
     .map((p, idx) => ({
       id: String(p.id || `prov_${idx + 1}`),
       name: String(p.name || `Provider #${idx + 1}`),
+      kind: normalizeKind(p.kind),
+      preset: String(p.preset ?? ''),
       format: normalizeFormat(p.format),
       baseUrl: String(p.base_url ?? p.baseUrl ?? ''),
       apiKey: String(p.api_key ?? p.apiKey ?? ''),
@@ -289,6 +424,7 @@ function fromServerConfig(raw: Record<string, unknown>): AiConfig {
         ? ((p.available_models ?? p.availableModels) as unknown[]).map((m) => String(m)).filter(Boolean)
         : [],
       enabled: p.enabled !== false,
+      settings: fromServerSettings(p.settings),
     }))
   const llmRaw = (raw.active_llm ?? raw.activeLlm ?? {}) as Record<string, unknown>
   const imgRaw = (raw.active_image ?? raw.activeImage ?? {}) as Record<string, unknown>
@@ -321,12 +457,15 @@ function toServerConfig(c: AiConfig): Record<string, unknown> {
     providers: c.providers.map((p) => ({
       id: p.id,
       name: p.name.trim(),
+      kind: p.kind || 'both',
+      preset: p.preset || '',
       format: p.format,
       base_url: p.baseUrl.trim(),
       api_key: p.apiKey.trim(),
       models: p.models.map((m) => m.trim()).filter(Boolean),
       available_models: p.availableModels.map((m) => m.trim()).filter(Boolean),
       enabled: p.enabled,
+      settings: toServerSettings(p.settings),
     })),
   }
 }
@@ -338,6 +477,7 @@ export interface ConfiguredModelEntry {
   key: string
   providerId: string
   providerName: string
+  kind: AiProviderKind
   format: AiApiFormat
   model: string
   label: string
@@ -353,10 +493,13 @@ export function decodeModelKey(key: string): AiModelRef {
   return { providerId: key.slice(0, idx), model: key.slice(idx + 2) }
 }
 
-export function allConfiguredModels(c: AiConfig): ConfiguredModelEntry[] {
+export function allConfiguredModels(c: AiConfig, role?: 'llm' | 'image'): ConfiguredModelEntry[] {
   const out: ConfiguredModelEntry[] = []
   for (const p of c.providers) {
     if (!p.enabled || !p.baseUrl.trim() || !p.apiKey.trim()) continue
+    const kind = p.kind || 'both'
+    if (role === 'llm' && kind === 'image') continue
+    if (role === 'image' && kind === 'llm') continue
     for (const m of p.models) {
       const model = m.trim()
       if (!model) continue
@@ -365,6 +508,7 @@ export function allConfiguredModels(c: AiConfig): ConfiguredModelEntry[] {
         key: `${p.id}::${model}`,
         providerId: p.id,
         providerName: p.name || fmtLabel,
+        kind,
         format: p.format,
         model,
         label: `[${fmtLabel}] ${p.name || p.id} · ${model}`,
@@ -376,13 +520,21 @@ export function allConfiguredModels(c: AiConfig): ConfiguredModelEntry[] {
 
 export function resolveActiveModel(c: AiConfig, role: 'llm' | 'image'): AiModelRef | null {
   const ref = role === 'image' ? c.activeImage : c.activeLlm
-  const entries = allConfiguredModels(c)
+  const allEntries = allConfiguredModels(c)
   if (ref.providerId && ref.model) {
-    const hit = entries.find((e) => e.providerId === ref.providerId && e.model === ref.model)
+    const hit = allEntries.find((e) => e.providerId === ref.providerId && e.model === ref.model)
     if (hit) return { providerId: hit.providerId, model: hit.model }
   }
-  if (role === 'llm' && entries.length > 0) {
-    return { providerId: entries[0].providerId, model: entries[0].model }
+  if (role === 'llm') {
+    const llmEntries = allConfiguredModels(c, 'llm')
+    if (llmEntries.length > 0) {
+      return { providerId: llmEntries[0].providerId, model: llmEntries[0].model }
+    }
+  } else if (role === 'image') {
+    const imgEntry = allEntries.find((e) => e.kind === 'image')
+    if (imgEntry) {
+      return { providerId: imgEntry.providerId, model: imgEntry.model }
+    }
   }
   return null
 }
@@ -407,7 +559,7 @@ export async function saveAiConfigFile(c: AiConfig): Promise<AiConfig> {
   return fromServerConfig(raw)
 }
 
-/** 测试单个接口连通性并拉取可用模型列表（支持 4 种协议）。 */
+/** 测试单个接口连通性并拉取可用模型列表（支持多协议）。 */
 export const testAiProvider = (p: Pick<AiProvider, 'format' | 'baseUrl' | 'apiKey'>) =>
   post<{ ok: boolean; models: string[] }>('/api/ai/test', {
     config: {
@@ -442,14 +594,37 @@ export const getLocalModels = () => req<LocalModelsStatus>('/api/ai/models')
 export const downloadLocalModels = () => post<{ started: boolean; reason?: string }>('/api/ai/models/download', {})
 export const localModelsProgress = () => req<LocalModelsProgress>('/api/ai/models/progress')
 
-export const autoGrade = (mode: 'rule' | 'ai', cfg?: AiConfig, intent?: string) => {
+export const resolveAiMaskOps = (masks: unknown[], strength = AI_STRENGTH_DEFAULT) =>
+  post<{ mask_ops: AiMaskOp[] }>('/api/ai/masks/resolve', { masks, strength })
+
+export const autoGrade = (
+  mode: 'rule' | 'ai',
+  cfg?: AiConfig,
+  intent?: string,
+  extra?: {
+    existingMasks?: unknown[]
+    allowMasks?: boolean
+    thinkingEffort?: ThinkingEffort
+    thinkingBudget?: number | null
+  },
+) => {
   const active = cfg ? resolveActiveModel(cfg, 'llm') : null
-  return post<{ adjustments: Partial<Adjustments>; note: string; model: string }>(
+  return post<{
+    adjustments: Partial<Adjustments>
+    mask_ops?: AiMaskOp[]
+    note: string
+    model: string
+    thinking?: string
+  }>(
     '/api/auto', {
       mode,
       config: active ? { provider_id: active.providerId, model: active.model } : undefined,
       intent: intent !== undefined ? intent.trim() : undefined,
       strength: cfg ? cfg.strength : undefined,
+      existing_masks: extra?.existingMasks,
+      allow_masks: extra?.allowMasks,
+      thinking_effort: extra?.thinkingEffort || undefined,
+      thinking_budget: extra?.thinkingBudget ?? undefined,
     })
 }
 

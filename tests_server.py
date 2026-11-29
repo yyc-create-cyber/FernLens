@@ -936,6 +936,309 @@ def test_ai_config_json_and_multiprovider():
             ai_providers._http_json = orig_http_json
 
 
+def test_ai_presets_kind_settings_and_image_formats():
+    """验证 kind/preset/settings 持久化、模型参数透传、火山方舟与通义百炼生图协议。"""
+    import base64
+    import ai_providers
+    orig_path_fn = ai_providers.config_path
+    orig_http_json = ai_providers._http_json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_file = os.path.join(tmp, "api.json")
+        ai_providers.config_path = lambda: cfg_file
+        try:
+            payload = {
+                "active_llm": {"provider_id": "ds1", "model": "deepseek-chat"},
+                "active_image": {"provider_id": "bd1", "model": "doubao-seededit-3-0-i2i-250628"},
+                "providers": [
+                    {
+                        "id": "ds1", "name": "DeepSeek", "kind": "llm", "preset": "deepseek",
+                        "format": "openai-chat", "base_url": "https://api.deepseek.com/v1",
+                        "api_key": "sk-ds", "models": ["deepseek-chat"],
+                        "settings": {"temperature": 0.25, "max_tokens": 4096, "top_p": 0.85,
+                                     "timeout": 60, "system_prompt": "偏好电影胶片感"},
+                    },
+                    {
+                        "id": "bd1", "name": "字节跳动", "kind": "image", "preset": "bytedance-img",
+                        "format": "volcengine-image", "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+                        "api_key": "ark-k", "models": ["doubao-seededit-3-0-i2i-250628"],
+                        "settings": {"size": "adaptive", "timeout": 120},
+                    },
+                    {
+                        "id": "qw1", "name": "通义千问", "kind": "image", "preset": "qwen-img",
+                        "format": "dashscope-image", "base_url": "https://dashscope.aliyuncs.com/api/v1",
+                        "api_key": "qw-k", "models": ["qwen-image-edit"],
+                        "settings": {"size": "1024x1024"},
+                    },
+                    {
+                        "id": "gem1", "name": "Gemini 生图", "kind": "image", "preset": "gemini-img",
+                        "format": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                        "api_key": "gm-k", "models": ["gemini-2.5-flash-image-preview"],
+                        "settings": {"aspect_ratio": "16:9"},
+                    },
+                ],
+            }
+            r = client.put(_auth("/api/ai/config"), json=payload)
+            assert r.status_code == 200, r.text
+            saved = r.json()
+            assert saved["providers"][0]["kind"] == "llm"
+            assert saved["providers"][0]["preset"] == "deepseek"
+            assert saved["providers"][0]["settings"]["max_tokens"] == 4096
+            assert saved["providers"][1]["format"] == "volcengine-image"
+            assert saved["providers"][2]["format"] == "dashscope-image"
+
+            calls = []
+            tiny_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nFAKE").decode("ascii")
+
+            def fake_http(url, method="GET", headers=None, payload=None, timeout=90):
+                calls.append((url, method, headers, payload, timeout))
+                if url.endswith("/chat/completions"):
+                    return {"choices": [{"message": {"content": "ds-ok"}}]}
+                if url.endswith("/images/generations"):
+                    return {"data": [{"b64_json": tiny_png_b64}]}
+                if url.endswith("/services/aigc/multimodal-generation/generation"):
+                    return {
+                        "output": {
+                            "choices": [{
+                                "message": {"content": [{"image": f"data:image/png;base64,{tiny_png_b64}"}]}
+                            }]
+                        }
+                    }
+                if ":generateContent" in url:
+                    return {
+                        "candidates": [{
+                            "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": tiny_png_b64}}]}
+                        }]
+                    }
+                if url.endswith("/models"):
+                    return {"data": [{"id": "qwen-image-edit"}]}
+                raise AssertionError(f"unexpected url: {url}")
+
+            ai_providers._http_json = fake_http
+
+            # 1. LLM settings 透传验证
+            rc = _post_json("/api/ai/chat", {"messages": [{"role": "user", "content": "hi"}]})
+            assert rc.status_code == 200 and rc.json()["text"] == "ds-ok"
+            body = calls[-1][3]
+            assert body["temperature"] == 0.25 and body["max_tokens"] == 4096 and body["top_p"] == 0.85
+            assert calls[-1][4] == 60
+            assert body["messages"][0]["role"] == "system" and "电影胶片感" in body["messages"][0]["content"]
+
+            # 2. 字节跳动火山方舟生图协议验证
+            r_bd = client.post(
+                _auth("/api/ai/image-edit"),
+                data={"prompt": "黄昏氛围", "provider_id": "bd1", "model": "doubao-seededit-3-0-i2i-250628"},
+                files={"image": ("s.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
+            )
+            assert r_bd.status_code == 200 and r_bd.content.startswith(b"\x89PNG")
+            assert calls[-1][0] == "https://ark.cn-beijing.volces.com/api/v3/images/generations"
+            assert calls[-1][3]["size"] == "adaptive"
+
+            # 3. 通义百炼 qwen-image-edit 协议验证
+            r_qw = client.post(
+                _auth("/api/ai/image-edit"),
+                data={"prompt": "雪山背景", "provider_id": "qw1", "model": "qwen-image-edit"},
+                files={"image": ("s.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
+            )
+            assert r_qw.status_code == 200 and r_qw.content.startswith(b"\x89PNG")
+            assert calls[-1][0] == "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+            assert calls[-1][3]["parameters"]["size"] == "1024*1024"
+
+            # 4. Gemini aspect_ratio 参数验证
+            r_gm = client.post(
+                _auth("/api/ai/image-edit"),
+                data={"prompt": "胶片色调", "provider_id": "gem1", "model": "gemini-2.5-flash-image-preview"},
+                files={"image": ("s.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
+            )
+            assert r_gm.status_code == 200 and r_gm.content.startswith(b"\x89PNG")
+            assert calls[-1][3]["generationConfig"]["imageConfig"]["aspectRatio"] == "16:9"
+
+            # 5. DashScope 拉取模型自动映射 compatible-mode/v1/models
+            models = ai_providers.fetch_models("dashscope-image", "https://dashscope.aliyuncs.com/api/v1", "qw-k")
+            assert models == ["qwen-image-edit"]
+            assert calls[-1][0] == "https://dashscope.aliyuncs.com/compatible-mode/v1/models"
+        finally:
+            ai_providers.config_path = orig_path_fn
+            ai_providers._http_json = orig_http_json
+
+
+def test_thinking_depth_and_ai_mask_control():
+    """验证自定义思考深度（4 种协议 + 不支持时自动降级）与 AI 修图控制蒙版（add/update/delete/resolve）。"""
+    import json
+    import ai_providers
+    import segment
+    orig_path_fn = ai_providers.config_path
+    orig_http_json = ai_providers._http_json
+    orig_seg_local = segment.segment_local
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_file = os.path.join(tmp, "api.json")
+        ai_providers.config_path = lambda: cfg_file
+        img_path = os.path.join(tmp, "scene.png")
+        cv2.imencode(".png", cv2.cvtColor(_make_image(48, 64), cv2.COLOR_RGB2BGR))[1].tofile(img_path)
+        assert _post_json("/api/open", {"path": img_path}).status_code == 200
+
+        try:
+            payload = {
+                "active_llm": {"provider_id": "o1", "model": "o3"},
+                "providers": [
+                    {
+                        "id": "o1", "name": "OAI Chat", "kind": "llm", "format": "openai-chat",
+                        "base_url": "https://api.openai.com/v1", "api_key": "k1", "models": ["o3"],
+                        "settings": {"thinking_effort": "high"},
+                    },
+                    {
+                        "id": "r1", "name": "OAI Resp", "kind": "llm", "format": "openai-responses",
+                        "base_url": "https://api.openai.com/v1", "api_key": "k2", "models": ["gpt-5"],
+                        "settings": {"thinking_effort": "medium"},
+                    },
+                    {
+                        "id": "a1", "name": "Claude", "kind": "llm", "format": "anthropic",
+                        "base_url": "https://api.anthropic.com", "api_key": "k3", "models": ["claude-sonnet-4-5"],
+                        "settings": {"thinking_effort": "high", "thinking_budget": 6000, "max_tokens": 2048},
+                    },
+                    {
+                        "id": "g1", "name": "Gemini", "kind": "llm", "format": "gemini",
+                        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                        "api_key": "k4", "models": ["gemini-2.5-flash"],
+                        "settings": {"thinking_effort": "low", "thinking_budget": 2048},
+                    },
+                ],
+            }
+            r = client.put(_auth("/api/ai/config"), json=payload)
+            assert r.status_code == 200, r.text
+            saved_p = {p["id"]: p for p in r.json()["providers"]}
+            assert saved_p["a1"]["settings"]["thinking_effort"] == "high"
+            assert saved_p["a1"]["settings"]["thinking_budget"] == 6000
+
+            calls = []
+            reject_reasoning_once = {"flag": False}
+
+            def fake_http(url, method="GET", headers=None, payload=None, timeout=90):
+                calls.append((url, payload, timeout))
+                if url.endswith("/chat/completions"):
+                    if reject_reasoning_once["flag"] and "reasoning_effort" in (payload or {}):
+                        reject_reasoning_once["flag"] = False
+                        raise RuntimeError("400: Unrecognized request argument supplied: reasoning_effort")
+                    # 若是 /api/auto 的精修请求，返回带 masks 的 JSON
+                    user_txt = str(payload["messages"][-1]["content"])
+                    if "资深商业修图师" in user_txt:
+                        return {"choices": [{"message": {
+                            "reasoning_content": "先压暗天空再提亮主体",
+                            "content": json.dumps({
+                                "note": "压暗天空并提亮人物",
+                                "adjustments": {"contrast": 20, "clarity": 15},
+                                "masks": [
+                                    {"action": "add", "kind": "ai", "ai_target": "sky",
+                                     "name": "AI 天空", "adj": {"exposure": -0.6, "temperature": -20}},
+                                    {"action": "add", "kind": "radial", "name": "暖光晕",
+                                     "cx": 0.2, "cy": 0.2, "radius": 0.35, "feather": 60,
+                                     "adj": {"exposure": 0.5, "temperature": 30}},
+                                ],
+                            }, ensure_ascii=False),
+                        }}]}
+                    return {"choices": [{"message": {"reasoning_content": "chat-thought", "content": "chat-ans"}}]}
+                if url.endswith("/responses"):
+                    return {
+                        "output": [
+                            {"type": "reasoning", "summary": [{"text": "resp-thought"}]},
+                            {"type": "output_text", "text": "resp-ans"},
+                        ]
+                    }
+                if url.endswith("/messages"):
+                    return {
+                        "content": [
+                            {"type": "thinking", "thinking": "claude-thought"},
+                            {"type": "text", "text": "claude-ans"},
+                        ]
+                    }
+                if ":generateContent" in url:
+                    return {
+                        "candidates": [{
+                            "content": {"parts": [
+                                {"text": "gem-thought", "thought": True},
+                                {"text": "gem-ans"},
+                            ]}
+                        }]
+                    }
+                raise AssertionError(f"unexpected url: {url}")
+
+            ai_providers._http_json = fake_http
+            segment.segment_local = lambda rgb8, target: (
+                {"target": target, "model": "mock-seg", "mask_png": "FAKEMASKPNG", "width": 64, "height": 48}
+                if target == "sky" else (_ for _ in ()).throw(ValueError("no person"))
+            )
+
+            msgs = [{"role": "user", "content": "分析光影"}]
+
+            # 1. OpenAI Chat reasoning_effort + 实时覆盖 + 不支持降级重试
+            c1 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "o1", "model": "o3"})
+            assert c1.status_code == 200 and c1.json()["thinking"] == "chat-thought"
+            assert calls[-1][1]["reasoning_effort"] == "high"
+
+            c1_override = _post_json("/api/ai/chat", {
+                "messages": msgs, "provider_id": "o1", "model": "o3", "thinking_effort": "low",
+            })
+            assert c1_override.status_code == 200 and calls[-1][1]["reasoning_effort"] == "low"
+
+            reject_reasoning_once["flag"] = True
+            c1_fallback = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "o1", "model": "o3"})
+            assert c1_fallback.status_code == 200 and "reasoning_effort" not in calls[-1][1]
+
+            # 2. OpenAI Responses reasoning.effort
+            c2 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "r1", "model": "gpt-5"})
+            assert c2.status_code == 200 and c2.json()["text"] == "resp-ans" and c2.json()["thinking"] == "resp-thought"
+            assert calls[-1][1]["reasoning"] == {"effort": "medium"}
+
+            # 3. Anthropic extended thinking（自动扩容 max_tokens > budget_tokens 并移除 temperature）
+            c3 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "a1", "model": "claude-sonnet-4-5"})
+            assert c3.status_code == 200 and c3.json()["text"] == "claude-ans" and c3.json()["thinking"] == "claude-thought"
+            assert calls[-1][1]["thinking"] == {"type": "enabled", "budget_tokens": 6000}
+            assert calls[-1][1]["max_tokens"] >= 7024 and "temperature" not in calls[-1][1]
+
+            # 4. Gemini thinkingConfig.thinkingBudget + 排除 thought 分块污染正文
+            c4 = _post_json("/api/ai/chat", {"messages": msgs, "provider_id": "g1", "model": "gemini-2.5-flash"})
+            assert c4.status_code == 200 and c4.json()["text"] == "gem-ans" and c4.json()["thinking"] == "gem-thought"
+            assert calls[-1][1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 2048}
+
+            # 5. /api/auto AI 调色同时返回全局参数 + 像素级/几何蒙版指令（按 strength=0.5 缩放）
+            ra = _post_json("/api/auto", {
+                "mode": "ai",
+                "strength": 0.5,
+                "intent": "压暗天空并加暖色光晕",
+                "existing_masks": [{"index": 0, "name": "旧蒙版", "kind": "linear"}],
+                "allow_masks": True,
+            })
+            assert ra.status_code == 200, ra.text
+            aj = ra.json()
+            assert aj["adjustments"]["contrast"] == 10.0 and aj["adjustments"]["clarity"] == 7.5
+            assert len(aj["mask_ops"]) == 2
+            m_sky, m_rad = aj["mask_ops"]
+            assert m_sky["kind"] == "ai" and m_sky["mask_png"] == "FAKEMASKPNG"
+            assert m_sky["adj"]["exposure"] == -0.3 and m_sky["adj"]["temperature"] == -10.0
+            assert m_rad["kind"] == "radial" and m_rad["adj"]["exposure"] == 0.25
+
+            # 6. /api/ai/masks/resolve：覆盖语义分割失败时优雅退化为几何蒙版，以及 update / delete
+            rm = _post_json("/api/ai/masks/resolve", {
+                "strength": 1.0,
+                "masks": [
+                    {"action": "add", "kind": "ai", "ai_target": "person", "name": "人物补光", "adj": {"exposure": 0.4}},
+                    {"action": "update", "index": 0, "feather": 40, "adj": {"highlights": -30}},
+                    {"action": "delete", "index": 1},
+                ],
+            })
+            assert rm.status_code == 200, rm.text
+            ops = rm.json()["mask_ops"]
+            assert len(ops) == 3
+            assert ops[0]["action"] == "add" and ops[0]["kind"] == "radial" and "fallback_reason" in ops[0]
+            assert ops[1]["action"] == "update" and ops[1]["feather"] == 40.0 and ops[1]["adj"]["highlights"] == -30.0
+            assert ops[2] == {"action": "delete", "index": 1}
+        finally:
+            ai_providers.config_path = orig_path_fn
+            ai_providers._http_json = orig_http_json
+            segment.segment_local = orig_seg_local
+
+
 # ======================================================================
 CASES = [test_meta_and_auth, test_open_and_meta_width_height, test_open_bad_file,
          test_save_bitwise_parity_with_core, test_save_default_params_short_path,
@@ -945,6 +1248,8 @@ CASES = [test_meta_and_auth, test_open_and_meta_width_height, test_open_bad_file
          test_auto_rule, test_pick, test_defaults,
          test_open_upload_and_render_download, test_ai_endpoints_with_mock,
          test_ai_config_json_and_multiprovider,
+         test_ai_presets_kind_settings_and_image_formats,
+         test_thinking_depth_and_ai_mask_control,
          test_ai_mask_requires_image, test_ai_mask_save_parity,
          test_library_multi_image, test_ai_mask_local_engine,
          test_depth_relight_real_model, test_color_match,

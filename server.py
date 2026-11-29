@@ -987,6 +987,13 @@ class AiChatReq(BaseModel):
     model: str = ""
     temperature: float = 0.7
     max_tokens: int = 2048
+    thinking_effort: str = ""
+    thinking_budget: int | None = None
+
+
+class AiMaskResolveReq(BaseModel):
+    masks: list = []
+    strength: float = auto.AI_DEFAULT_STRENGTH
 
 
 class AiMaskReq(BaseModel):
@@ -1256,11 +1263,29 @@ def api_auto(req: dict, _=Depends(_auth)):
         strength = auto.AI_DEFAULT_STRENGTH
     strength = max(0.0, min(1.0, strength))
     try:
-        d, note, model = auto.suggest_ai(  # 阻塞型，线程池内执行
-            doc.source, config, intent=intent, strength=strength)
+        if auto.suggest_ai is not auto._ORIG_SUGGEST_AI:
+            d, note, model = auto.suggest_ai(
+                doc.source, config, intent=intent, strength=strength)
+            return {"adjustments": d or {}, "mask_ops": [], "note": note, "model": model, "thinking": ""}
+        existing_masks = req.get("existing_masks") if isinstance(req.get("existing_masks"), list) else None
+        allow_masks = bool(req.get("allow_masks", True))
+        thinking_effort = str(req.get("thinking_effort") or "").strip() or None
+        raw_budget = req.get("thinking_budget")
+        thinking_budget = int(raw_budget) if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool) else None
+        res = auto.suggest_ai_rich(
+            doc.source, config, intent=intent, strength=strength,
+            existing_masks=existing_masks, allow_masks=allow_masks,
+            thinking_effort=thinking_effort, thinking_budget=thinking_budget,
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-    return {"adjustments": d or {}, "note": note, "model": model}
+    return {
+        "adjustments": res.get("adjustments") or {},
+        "mask_ops": res.get("mask_ops") or [],
+        "note": res.get("note", ""),
+        "model": res.get("model", ""),
+        "thinking": res.get("thinking", ""),
+    }
 
 
 def _ai_config_from(raw) -> dict | None:
@@ -1309,17 +1334,19 @@ def api_ai_test(req: AiTestReq, _=Depends(_auth)):
 
 @app.post("/api/ai/chat")
 def api_ai_chat(req: AiChatReq, _=Depends(_auth)):
-    """多模态对话 / 调色参数生成（统一经由 api.json 适配 4 种协议，避免前端 CORS）。"""
+    """多模态对话 / 调色参数生成（统一经由 api.json 适配多协议，支持自定义思考深度）。"""
     override = {"provider_id": req.provider_id, "model": req.model} if (req.provider_id or req.model) else None
     ep = ai_providers.resolve_endpoint(override, role="llm")
     if ep is None:
-        raise HTTPException(status_code=400, detail="未配置对话模型：请在「AI 接口管理」中添加接口并选择模型")
+        raise HTTPException(status_code=400, detail="未配置对话模型：请在「接口设置」中添加接口并选择模型")
     try:
-        text = ai_providers.chat_completion(
+        text, thinking = ai_providers.chat_completion_detailed(
             ep,
             req.messages,
             temperature=float(req.temperature),
             max_tokens=int(req.max_tokens),
+            thinking_effort=req.thinking_effort or None,
+            thinking_budget=req.thinking_budget,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -1327,10 +1354,21 @@ def api_ai_chat(req: AiChatReq, _=Depends(_auth)):
         raise HTTPException(status_code=502, detail="AI 没有返回文本内容")
     return {
         "text": text,
+        "thinking": thinking,
         "model": ep["model"],
         "format": ep["format"],
         "provider_id": ep["provider_id"],
     }
+
+
+@app.post("/api/ai/masks/resolve")
+def api_ai_masks_resolve(req: AiMaskResolveReq, _=Depends(_auth)):
+    """解析 AI 返回的蒙版指令：钳制局部参数/几何，并自动调用本地分割引擎生成像素级掩码。"""
+    with _state_lock:
+        src = np.array(doc.source, copy=True) if doc.source is not None else None
+    sanitized = auto.sanitize_ai_masks(req.masks, float(req.strength))
+    resolved = auto.resolve_ai_mask_ops(src, sanitized)
+    return {"mask_ops": resolved}
 
 
 @app.post("/api/ai/image-edit")

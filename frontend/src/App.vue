@@ -361,8 +361,8 @@ onBeforeUnmount(() => {
         <button class="btn" :title="t('app.prefsTip')" @click="openPrefs">
           <Icon name="palette" /> {{ t('app.prefs') }}
         </button>
-        <button class="btn icon" :title="t('app.aiSettingsTip')" @click="openAiSettings">
-          <Icon name="settings" />
+        <button class="btn api-btn" :class="{ on: store.aiSettingsOpen }" :title="t('app.aiSettingsTip')" @click="openAiSettings('hub')">
+          <Icon name="settings" /> {{ tx('接口设置', 'APIs') }}
           <span v-if="!aiConfigured()" class="alert-dot" />
         </button>
       </header>
@@ -663,7 +663,7 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--warn);
 }
-.btn.icon { position: relative; }
+.btn.icon, .api-btn { position: relative; }
 
 /* ---------- 子条（裁剪 / 图章） ---------- */
 .subbar {

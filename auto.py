@@ -38,6 +38,39 @@ _SCALAR_FIELDS = {
     "saturation": (-100.0, 100.0),
     "vibrance": (-100.0, 100.0),
     "blackwhite": (0.0, 100.0),
+    "clarity": (-100.0, 100.0),
+    "denoise": (0.0, 100.0),
+    "sharpen": (0.0, 100.0),
+    "dehaze": (-100.0, 100.0),
+}
+
+AI_MASK_TARGETS = ("subject", "person", "background", "sky", "depth_near", "depth_far")
+_AI_MASK_TARGET_ALIASES = {
+    "subject": "subject",
+    "object": "subject",
+    "main": "subject",
+    "foreground": "depth_near",
+    "near": "depth_near",
+    "depth_near": "depth_near",
+    "far": "depth_far",
+    "distance": "depth_far",
+    "depth_far": "depth_far",
+    "person": "person",
+    "people": "person",
+    "portrait": "person",
+    "human": "person",
+    "face": "person",
+    "background": "background",
+    "bg": "background",
+    "sky": "sky",
+}
+_AI_MASK_TARGET_LABELS = {
+    "subject": "主体",
+    "person": "人物",
+    "background": "背景",
+    "sky": "天空",
+    "depth_near": "近景",
+    "depth_far": "远景",
 }
 
 # AI 返回参数的默认强度（0=不动，1=完全按模型给的量）。0.6 让模型的
@@ -181,7 +214,8 @@ def sanitize_ai_params(data: dict, strength: float = AI_DEFAULT_STRENGTH) -> dic
     for name, (lo, hi) in _SCALAR_FIELDS.items():
         if name in data and _finite(data[name]):
             v = _clamp(data[name], lo, hi) * gain
-            if abs(v) > 0.4:
+            thresh = 0.02 if name == "exposure" else 0.4
+            if abs(v) > thresh:
                 out[name] = round(v, 2)
 
     curves = data.get("curves")
@@ -256,6 +290,190 @@ def sanitize_ai_params(data: dict, strength: float = AI_DEFAULT_STRENGTH) -> dic
     return out
 
 
+def _sanitize_mask_geometry(raw: dict, out: dict, kind: str | None = None) -> None:
+    if kind in ("linear", None):
+        for k in ("x1", "y1", "x2", "y2"):
+            if k in raw and _finite(raw[k]):
+                out[k] = round(_clamp(raw[k], 0.0, 1.0), 4)
+    if kind in ("radial", None):
+        for k in ("cx", "cy"):
+            if k in raw and _finite(raw[k]):
+                out[k] = round(_clamp(raw[k], 0.0, 1.0), 4)
+        if "radius" in raw and _finite(raw["radius"]):
+            out["radius"] = round(_clamp(raw["radius"], 0.03, 1.0), 4)
+        if "aspect" in raw and _finite(raw["aspect"]):
+            out["aspect"] = round(_clamp(raw["aspect"], 0.2, 5.0), 3)
+        if "angle" in raw and _finite(raw["angle"]):
+            out["angle"] = round(_clamp(raw["angle"], -180.0, 180.0), 2)
+    if kind in ("polygon", None) and isinstance(raw.get("points"), (list, tuple)):
+        pts = []
+        for p in raw["points"][:24]:
+            if isinstance(p, (list, tuple)) and len(p) == 2 and _finite(p[0]) and _finite(p[1]):
+                pts.append([round(_clamp(p[0], 0.0, 1.0), 4), round(_clamp(p[1], 0.0, 1.0), 4)])
+        if len(pts) >= 3:
+            out["points"] = pts
+
+
+def sanitize_ai_masks(raw_masks, strength: float = AI_DEFAULT_STRENGTH) -> list[dict]:
+    """规整 AI 返回的蒙版操作列表（add / update / delete / clear），并对局部参数按 strength 缩放。"""
+    if not isinstance(raw_masks, list):
+        return []
+    ops: list[dict] = []
+    for item in raw_masks[:4]:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or "add").strip().lower()
+        if action == "clear":
+            ops.append({"action": "clear"})
+            continue
+
+        idx_raw = item.get("index")
+        idx = int(idx_raw) if isinstance(idx_raw, int) and not isinstance(idx_raw, bool) and idx_raw >= 0 else None
+        name = str(item.get("name") or "").strip()[:40]
+
+        if action in ("delete", "remove"):
+            if idx is not None or name:
+                op: dict = {"action": "delete"}
+                if idx is not None:
+                    op["index"] = idx
+                if name:
+                    op["name"] = name
+                ops.append(op)
+            continue
+
+        adj_raw = item.get("adj") if isinstance(item.get("adj"), dict) else item.get("adjustments")
+        adj_clean = sanitize_ai_params(adj_raw, strength) if isinstance(adj_raw, dict) else {}
+        adj_clean.pop("blackwhite", None)  # 蒙版局部不支持全局 blackwhite
+
+        if action == "update":
+            if idx is None and not name:
+                continue
+            op = {"action": "update"}
+            if idx is not None:
+                op["index"] = idx
+            if name:
+                op["name"] = name
+            if isinstance(item.get("enabled"), bool):
+                op["enabled"] = item["enabled"]
+            if isinstance(item.get("invert"), bool):
+                op["invert"] = item["invert"]
+            if "feather" in item and _finite(item["feather"]):
+                op["feather"] = round(_clamp(item["feather"], 0.0, 100.0), 1)
+            _sanitize_mask_geometry(item, op, None)
+            if adj_clean:
+                op["adj"] = adj_clean
+            ops.append(op)
+            continue
+
+        # 默认 action == "add"
+        raw_target = str(item.get("ai_target") or item.get("target") or "").strip().lower()
+        norm_target = _AI_MASK_TARGET_ALIASES.get(raw_target, "")
+        kind_raw = str(item.get("kind") or ("ai" if norm_target else "radial")).strip().lower()
+        if kind_raw not in ("ai", "linear", "radial", "polygon"):
+            kind_raw = "ai" if norm_target else "radial"
+        if kind_raw == "ai" and not norm_target:
+            norm_target = "subject"
+
+        op = {
+            "action": "add",
+            "kind": kind_raw,
+            "enabled": bool(item.get("enabled", True)),
+            "invert": bool(item.get("invert", False)),
+        }
+        default_feather = 0.0 if kind_raw == "ai" else 35.0
+        if "feather" in item and _finite(item["feather"]):
+            op["feather"] = round(_clamp(item["feather"], 0.0, 100.0), 1)
+        else:
+            op["feather"] = default_feather
+
+        if kind_raw == "ai":
+            op["ai_target"] = norm_target
+            op["name"] = name or f"AI {_AI_MASK_TARGET_LABELS.get(norm_target, norm_target)}"
+        elif kind_raw == "linear":
+            op["name"] = name or "AI 线性渐变"
+            op.update({"x1": 0.5, "y1": 0.05, "x2": 0.5, "y2": 0.55})
+            _sanitize_mask_geometry(item, op, "linear")
+        elif kind_raw == "radial":
+            op["name"] = name or "AI 径向光晕"
+            op.update({"cx": 0.5, "cy": 0.5, "radius": 0.34, "aspect": 1.0, "angle": 0.0})
+            _sanitize_mask_geometry(item, op, "radial")
+        elif kind_raw == "polygon":
+            op["name"] = name or "AI 多边形蒙版"
+            _sanitize_mask_geometry(item, op, "polygon")
+            if "points" not in op:
+                continue
+
+        op["adj"] = adj_clean
+        ops.append(op)
+    return ops
+
+
+def _fallback_geometric_for_target(op: dict, reason: str) -> dict:
+    """当本地分割模型未下载或画面中未检出对应语义目标时，优雅退化为几何软蒙版。"""
+    target = op.get("ai_target", "subject")
+    fb = dict(op)
+    fb["fallback_reason"] = reason[:160]
+    fb.pop("ai_target", None)
+    if target in ("sky", "depth_far"):
+        fb.update({
+            "kind": "linear",
+            "x1": 0.5, "y1": 0.0, "x2": 0.5, "y2": 0.56,
+            "feather": max(float(op.get("feather") or 0), 45.0),
+        })
+    elif target == "depth_near":
+        fb.update({
+            "kind": "linear",
+            "x1": 0.5, "y1": 0.98, "x2": 0.5, "y2": 0.44,
+            "feather": max(float(op.get("feather") or 0), 45.0),
+        })
+    elif target == "background":
+        fb.update({
+            "kind": "radial",
+            "cx": 0.5, "cy": 0.48, "radius": 0.36, "aspect": 0.9, "angle": 0.0,
+            "invert": not bool(op.get("invert", False)),
+            "feather": max(float(op.get("feather") or 0), 45.0),
+        })
+    else:  # subject / person
+        fb.update({
+            "kind": "radial",
+            "cx": 0.5, "cy": 0.48, "radius": 0.34, "aspect": 0.88, "angle": 0.0,
+            "feather": max(float(op.get("feather") or 0), 45.0),
+        })
+    return fb
+
+
+def resolve_ai_mask_ops(rgb8: np.ndarray | None, ops: list[dict]) -> list[dict]:
+    """对 add + kind=='ai' 的蒙版指令调用本地像素级分割引擎，填充 mask_png；不可用时退化为几何蒙版。"""
+    if not ops:
+        return []
+    resolved: list[dict] = []
+    seg_cache: dict[str, dict] = {}
+    for op in ops:
+        if op.get("action") != "add" or op.get("kind") != "ai":
+            resolved.append(dict(op))
+            continue
+        target = str(op.get("ai_target") or "subject")
+        if rgb8 is None:
+            resolved.append(_fallback_geometric_for_target(op, "未加载原图"))
+            continue
+        if target not in seg_cache:
+            try:
+                import segment
+                seg_cache[target] = segment.segment_local(rgb8, target)
+            except Exception as exc:
+                seg_cache[target] = {"_err": str(exc)}
+        res = seg_cache[target]
+        if "_err" in res or not res.get("mask_png"):
+            resolved.append(_fallback_geometric_for_target(op, res.get("_err", "分割失败")))
+        else:
+            item = dict(op)
+            item["mask_png"] = res["mask_png"]
+            item["mask_w"] = int(res.get("width") or 0)
+            item["mask_h"] = int(res.get("height") or 0)
+            resolved.append(item)
+    return resolved
+
+
 def _stats_text(rgb8: np.ndarray) -> str:
     """给模型的测量数据：让数字说话，弥补视觉估计不精的问题。"""
     small = core.downscale_max_edge(rgb8, 640)
@@ -273,7 +491,12 @@ def _stats_text(rgb8: np.ndarray) -> str:
             f"平均彩度={chroma:.3f}")
 
 
-def _build_messages(rgb8: np.ndarray, intent: str = "") -> list:
+def _build_messages(
+    rgb8: np.ndarray,
+    intent: str = "",
+    existing_masks: list | None = None,
+    allow_masks: bool = True,
+) -> list:
     data_url = _image_data_url(rgb8)
     want = intent.strip()[:600]
     if want:
@@ -286,6 +509,21 @@ def _build_messages(rgb8: np.ndarray, intent: str = "") -> list:
             "【用户要求】\n未指定。请自己判断题材、光线与色彩问题，选定一个"
             "最有说服力的风格方向并做到位。\n\n"
         )
+
+    mask_block = ""
+    if allow_masks:
+        cur_masks_str = json.dumps(existing_masks[:8], ensure_ascii=False) if existing_masks else "[]"
+        mask_block = (
+            '- "masks": 局部蒙版指令数组（最多 3 个；全局能解决的不要滥用蒙版，'
+            "当用户要求局部处理，或画面明显需要分离天空/主体/人物/背景/光晕/暗角时使用）：\n"
+            '  * 新建语义像素蒙版: {"action":"add","kind":"ai","ai_target":"subject"|"person"|"background"|"sky"|"depth_near"|"depth_far","name":"名称","invert":false,"feather":0,"adj":{局部参数}}\n'
+            '  * 新建线性渐变: {"action":"add","kind":"linear","name":"名称","x1":0..1,"y1":0..1,"x2":0..1,"y2":0..1,"feather":35,"adj":{局部参数}}（起点权重1→终点权重0）\n'
+            '  * 新建径向光晕/暗角: {"action":"add","kind":"radial","name":"名称","cx":0..1,"cy":0..1,"radius":0.1..0.8,"aspect":0.5..2,"angle":0,"invert":false,"feather":45,"adj":{局部参数}}\n'
+            '  * 新建多边形: {"action":"add","kind":"polygon","name":"名称","points":[[x,y],...],"feather":30,"adj":{局部参数}}\n'
+            '  * 修改或删除已有蒙版: {"action":"update","index":0,"feather":25,"enabled":true,"adj":{...}} 或 {"action":"delete","index":0}\n'
+            f"  当前已有蒙版列表：{cur_masks_str}\n"
+        )
+
     prompt = (
         "你是资深商业修图师与调色师。请把这张照片整理得干净、自然、可信，"
         "保留原片的光线与质感，只做真正需要的那部分调整。\n\n"
@@ -314,8 +552,8 @@ def _build_messages(rgb8: np.ndarray, intent: str = "") -> list:
         "11. 输出前自检：逐项问「这个数值会不会太猛」，把可疑项砍掉一半再输出。\n\n"
         "【可用字段】（全部可选，省略=0/不变）\n"
         '- 标量: temperature/tint (-100..100)，exposure (-5..5 EV)，'
-        "contrast/highlights/shadows/whites/blacks/saturation/vibrance (-100..100)，"
-        "blackwhite (0..100)\n"
+        "contrast/highlights/shadows/whites/blacks/saturation/vibrance/clarity/dehaze (-100..100)，"
+        "denoise/sharpen/blackwhite (0..100)\n"
         '- "curves": {"master"|"red"|"green"|"blue": [[x,y],...]}，每通道 2~5 个控制点，'
         "x∈[0,1] 严格递增、y∈[0,1]，首点 x=0、末点 x=1\n"
         '- "wheels": {"shadows"|"midtones"|"highlights"|"global": '
@@ -323,7 +561,8 @@ def _build_messages(rgb8: np.ndarray, intent: str = "") -> list:
         '- "pickers": [{"hue":0..360,"span":5..180,"hue_shift":-60..60,'
         '"saturation":-100..100,"luminance":-100..100}]，最多 4 个，'
         "用于对特定色相做局部调整\n"
-        '- "note": 一句话说明精修思路（中文）\n\n'
+        + mask_block
+        + '- "note": 一句话说明精修思路（中文）\n\n'
         "【输出】只输出一个 JSON 对象，不要 markdown、不要解释。\n\n"
         + _stats_text(rgb8)
     )
@@ -362,31 +601,69 @@ def _image_data_url(rgb8: np.ndarray, max_edge: int = _AI_IMAGE_MAX_EDGE,
     return "data:image/jpeg;base64," + base64.b64encode(buf).decode()
 
 
-def suggest_ai(rgb8: np.ndarray, config: dict | None = None,
-               timeout: int = 90, intent: str = "",
-               strength: float = AI_DEFAULT_STRENGTH) -> tuple:
-    """AI 精修：返回 (参数字典, 说明, 使用的模型描述)。
-
-    config 可传入覆盖配置或 {provider_id, model}，缺省从 api.json 读取；
-    未配置时抛 RuntimeError。intent 是用户填写的精修要求，为空时由模型自行判断风格。
-    """
+def suggest_ai_rich(
+    rgb8: np.ndarray,
+    config: dict | None = None,
+    timeout: int = 90,
+    intent: str = "",
+    strength: float = AI_DEFAULT_STRENGTH,
+    existing_masks: list | None = None,
+    allow_masks: bool = True,
+    thinking_effort: str | None = None,
+    thinking_budget: int | None = None,
+) -> dict:
+    """AI 精修增强版：同时支持全局参数、局部蒙版控制（masks）与自定义思考深度。"""
     ep = resolve_config(config)
     if ep is None:
         raise _no_config_error()
     model = ep["model"]
     base = ep["base_url"]
     fmt = ep["format"]
-    messages = _build_messages(rgb8, intent)
+    messages = _build_messages(rgb8, intent, existing_masks=existing_masks, allow_masks=allow_masks)
     try:
-        text = _chat(ep, messages, timeout=timeout)
+        text, thinking = ai_providers.chat_completion_detailed(
+            ep, messages, timeout=timeout, max_tokens=2048, temperature=0.3,
+            thinking_effort=thinking_effort, thinking_budget=thinking_budget,
+        )
         raw = _extract_json(text)
     except ValueError as exc:
         raise RuntimeError(f"{model}: {exc}") from exc
-    note = str(raw.get("note", "")).strip()[:100]
-    params = sanitize_ai_params(raw, strength)
-    if not params:
+
+    note = str(raw.get("note", "")).strip()[:120]
+    adj_src = raw.get("adjustments") if isinstance(raw.get("adjustments"), dict) else raw
+    params = sanitize_ai_params(adj_src, strength)
+
+    mask_ops: list[dict] = []
+    if allow_masks:
+        raw_masks = raw.get("masks")
+        if not isinstance(raw_masks, list) and isinstance(raw.get("adjustments"), dict):
+            raw_masks = raw["adjustments"].get("masks")
+        sanitized = sanitize_ai_masks(raw_masks, strength)
+        if sanitized:
+            mask_ops = resolve_ai_mask_ops(rgb8, sanitized)
+
+    if not params and not mask_ops:
         raise RuntimeError(f"{model}: 返回参数为空")
-    return params, note, f"{model} ({fmt})@{base}"
+    return {
+        "adjustments": params,
+        "mask_ops": mask_ops,
+        "note": note,
+        "model": f"{model} ({fmt})@{base}",
+        "thinking": thinking,
+    }
+
+
+def suggest_ai(rgb8: np.ndarray, config: dict | None = None,
+               timeout: int = 90, intent: str = "",
+               strength: float = AI_DEFAULT_STRENGTH) -> tuple:
+    """AI 精修：返回 (参数字典, 说明, 使用的模型描述)。"""
+    res = suggest_ai_rich(
+        rgb8, config=config, timeout=timeout, intent=intent, strength=strength, allow_masks=False,
+    )
+    return res["adjustments"], res["note"], res["model"]
+
+
+_ORIG_SUGGEST_AI = suggest_ai
 
 
 # ======================================================================

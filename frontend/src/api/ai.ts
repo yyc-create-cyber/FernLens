@@ -3,7 +3,7 @@
  *  2) aiImageEdit —— 原图 + 提示词交给生图/图像编辑模型。
  */
 import { authUrl, resolveActiveModel } from './client'
-import type { AiConfig } from './client'
+import type { AiConfig, ThinkingEffort } from './client'
 
 export type AiRole = 'system' | 'user' | 'assistant'
 
@@ -29,11 +29,14 @@ export interface AiChatOptions {
   model?: string
   temperature?: number
   maxTokens?: number
+  thinkingEffort?: ThinkingEffort
+  thinkingBudget?: number | null
   signal?: AbortSignal
 }
 
 export interface AiChatResult {
   text: string
+  thinking: string
   model: string
   format: string
   providerId: string
@@ -88,6 +91,8 @@ export async function aiChat(
       model,
       temperature: opts.temperature ?? 0.7,
       max_tokens: opts.maxTokens ?? 2048,
+      thinking_effort: opts.thinkingEffort || '',
+      thinking_budget: opts.thinkingBudget ?? null,
     }),
     signal: opts.signal,
   })
@@ -95,6 +100,7 @@ export async function aiChat(
 
   const raw = (await res.json()) as {
     text?: string
+    thinking?: string
     model?: string
     format?: string
     provider_id?: string
@@ -103,6 +109,7 @@ export async function aiChat(
   if (!text.trim()) throw new Error('AI 没有返回文本内容')
   return {
     text,
+    thinking: String(raw?.thinking ?? ''),
     model: raw?.model || model,
     format: raw?.format || '',
     providerId: raw?.provider_id || providerId,

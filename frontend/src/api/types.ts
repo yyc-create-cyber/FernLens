@@ -161,6 +161,31 @@ export const TONE_FIELDS = [
 ] as const
 export type ToneField = (typeof TONE_FIELDS)[number]
 
+export const EFFECT_FIELDS = ['clarity', 'denoise', 'sharpen', 'dehaze'] as const
+export type EffectField = (typeof EFFECT_FIELDS)[number]
+
+export const SCALAR_ADJ_FIELDS = [...TONE_FIELDS, ...EFFECT_FIELDS] as const
+export type ScalarAdjField = (typeof SCALAR_ADJ_FIELDS)[number]
+
+export interface AiMaskOp {
+  action: 'add' | 'update' | 'delete' | 'clear'
+  index?: number
+  name?: string
+  kind?: MaskKind
+  ai_target?: AiMaskTarget | string
+  enabled?: boolean
+  invert?: boolean
+  feather?: number
+  x1?: number; y1?: number; x2?: number; y2?: number
+  cx?: number; cy?: number; radius?: number; aspect?: number; angle?: number
+  points?: [number, number][]
+  mask_png?: string
+  mask_w?: number
+  mask_h?: number
+  fallback_reason?: string
+  adj?: Record<string, unknown>
+}
+
 /**
  * 按强度（0..1）缩放 AI 返回的调整参数，避免模型给过量数值导致过度后期。
  * 标量与曝光直接乘；曲线向恒等线收缩（y' = x + (y-x)*gain）；
@@ -172,7 +197,7 @@ export function scaleAiAdjustments(
   const gain = Math.min(1, Math.max(0, Number(strength)))
   if (!Number.isFinite(gain) || gain >= 1) return d
   const out: Record<string, unknown> = { ...d }
-  for (const name of TONE_FIELDS) {
+  for (const name of SCALAR_ADJ_FIELDS) {
     const v = out[name]
     if (typeof v === 'number' && Number.isFinite(v)) out[name] = v * gain
   }

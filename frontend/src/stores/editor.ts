@@ -4,10 +4,10 @@
  */
 import { reactive, toRaw } from 'vue'
 import {
-  Adjustments, CURVE_CHANNELS, GRADING_RANGES, TONE_FIELDS, aiMaskPixels,
+  Adjustments, CURVE_CHANNELS, GRADING_RANGES, SCALAR_ADJ_FIELDS, TONE_FIELDS, aiMaskPixels,
   defaultAdjustments,
 } from '@/api/types'
-import type { AdjustmentsLike, AiMaskTarget, MaskKind, MaskState, PickerState, WheelState } from '@/api/types'
+import type { AdjustmentsLike, AiMaskOp, AiMaskTarget, MaskKind, MaskState, PickerState, WheelState } from '@/api/types'
 import { defaultMask } from '@/api/types'
 import * as api from '@/api/client'
 import type { AiConfig, HistData, LibraryItem, LocalModelsStatus, RectNorm, ServerEvent } from '@/api/client'
@@ -141,10 +141,11 @@ const state = reactive({
   // 多图图库：每张图独立参数（imageParams），当前图 currentImageId
   library: [] as LibraryItem[],
   currentImageId: null as number | null,
-  // AI 设置（顶栏 ⚙ 打开，持久化到程序目录 api.json）
+  // AI 设置（顶栏打开，持久化到程序目录 api.json）
   aiConfig: api.emptyAiConfig(),
   aiIntent: '',
   aiSettingsOpen: false,
+  aiSettingsMode: 'hub' as 'hub' | 'add-llm' | 'add-image',
   aiStudioOpen: false,
   prefsOpen: false,
   aiChatOpen: false,
@@ -255,7 +256,8 @@ export async function saveAiIntent(intent: string): Promise<void> {
   await saveAiConfig(next)
 }
 
-export function openAiSettings(): void {
+export function openAiSettings(mode: 'hub' | 'add-llm' | 'add-image' = 'hub'): void {
+  state.aiSettingsMode = mode
   state.aiSettingsOpen = true
   void initAiConfig()
   void refreshLocalAI()
@@ -825,19 +827,18 @@ export async function saveBrowser(format: string): Promise<void> {
   state.status = `已下载 fernlens.${format}`
 }
 
-/** auto.suggest_* 结果按旧版 _apply_adjustment_dict 语义合并（M1 基础影调 + 曲线/色轮/取色点）。 */
-export function applyAdjustmentDict(d: Record<string, unknown>): void {
-  const a = state.adjustments
-  for (const name of TONE_FIELDS) {
+function _mergeAdjInto(target: AdjustmentsLike, d: Record<string, unknown>, allowBlackwhite: boolean): void {
+  for (const name of SCALAR_ADJ_FIELDS) {
+    if (name === 'blackwhite' && !allowBlackwhite) continue
     const v = d[name]
-    if (typeof v === 'number' && Number.isFinite(v)) (a as unknown as Record<string, number>)[name] = v
+    if (typeof v === 'number' && Number.isFinite(v)) (target as unknown as Record<string, number>)[name] = v
   }
   const curves = d['curves'] as Record<string, unknown> | undefined
   if (curves && typeof curves === 'object') {
     for (const ch of CURVE_CHANNELS) {
       const pts = curves[ch]
       if (Array.isArray(pts)) {
-        a.curves[ch] = pts
+        target.curves[ch] = pts
           .filter((p): p is [number, number] => Array.isArray(p) && p.length === 2)
           .map(([x, y]) => [Number(x) || 0, Number(y) || 0] as [number, number])
       }
@@ -848,7 +849,7 @@ export function applyAdjustmentDict(d: Record<string, unknown>): void {
     for (const range of GRADING_RANGES) {
       const w = wheels[range] as Partial<WheelState> | undefined
       if (w && typeof w === 'object') {
-        a.wheels[range] = {
+        target.wheels[range] = {
           hue: Number(w.hue) || 0,
           saturation: Number(w.saturation) || 0,
           luminance: Number(w.luminance) || 0,
@@ -857,7 +858,7 @@ export function applyAdjustmentDict(d: Record<string, unknown>): void {
     }
   }
   if (Array.isArray(d['pickers'])) {
-    a.pickers = (d['pickers'] as Record<string, unknown>[]).map((p) => ({
+    target.pickers = (d['pickers'] as Record<string, unknown>[]).map((p) => ({
       hue: Number(p.hue) || 0,
       color: Array.isArray(p.color) && p.color.length === 3
         ? [Number(p.color[0]) || 0, Number(p.color[1]) || 0, Number(p.color[2]) || 0]
@@ -869,7 +870,167 @@ export function applyAdjustmentDict(d: Record<string, unknown>): void {
       enabled: true,
     } satisfies PickerState))
   }
-  notifyCommitted()
+}
+
+/** auto.suggest_* 结果按旧版 _apply_adjustment_dict 语义合并（基础影调/效果 + 曲线/色轮/取色点）。 */
+export function applyAdjustmentDict(d: Record<string, unknown>, commit = true): void {
+  _mergeAdjInto(state.adjustments, d, true)
+  if (commit) notifyCommitted()
+}
+
+/** 提取轻量蒙版摘要给大模型做上下文（不含大体积 mask_png / strokes），让 AI 能理解并控制已有蒙版。 */
+export function summarizeMasksForAi(masks: MaskState[] = state.adjustments.masks): Record<string, unknown>[] {
+  return masks.map((m, index) => {
+    const adjSummary: Record<string, number> = {}
+    for (const k of SCALAR_ADJ_FIELDS) {
+      if (k === 'blackwhite') continue
+      const val = (m.adj as unknown as Record<string, number>)[k]
+      if (typeof val === 'number' && Math.abs(val) > 0.01) {
+        adjSummary[k] = Number(val.toFixed(2))
+      }
+    }
+    const base: Record<string, unknown> = {
+      index,
+      name: m.name,
+      kind: m.kind,
+      enabled: m.enabled,
+      invert: m.invert,
+      feather: m.feather,
+      adj: adjSummary,
+    }
+    if (m.kind === 'ai') base.ai_target = m.ai_target
+    else if (m.kind === 'linear') Object.assign(base, { x1: m.x1, y1: m.y1, x2: m.x2, y2: m.y2 })
+    else if (m.kind === 'radial') Object.assign(base, { cx: m.cx, cy: m.cy, radius: m.radius, aspect: m.aspect, angle: m.angle })
+    else if (m.kind === 'polygon') base.points_count = m.points.length
+    return base
+  })
+}
+
+/** 执行后端解析后的 AI 蒙版指令（add / update / delete / clear），返回人类可读摘要列表。 */
+export function applyAiMaskOps(ops: AiMaskOp[], commit = true): string[] {
+  if (!ops || !ops.length) return []
+  finishOrDiscardPendingPolygon()
+  const logs: string[] = []
+  let lastTouchedIdx: number | null = null
+
+  const findTargetIdx = (op: AiMaskOp): number => {
+    if (typeof op.index === 'number' && op.index >= 0 && op.index < state.adjustments.masks.length) {
+      return op.index
+    }
+    if (op.name) {
+      const q = op.name.trim().toLowerCase()
+      const hit = state.adjustments.masks.findIndex((m) => m.name.trim().toLowerCase() === q)
+      if (hit >= 0) return hit
+    }
+    return -1
+  }
+
+  for (const op of ops) {
+    if (op.action === 'clear') {
+      const count = state.adjustments.masks.length
+      state.adjustments.masks = []
+      state.maskSelected = null
+      if (state.editMode === 'mask') state.editMode = null
+      logs.push(tx(`已清空全部蒙版（${count} 个）`, `Cleared all masks (${count})`))
+      continue
+    }
+
+    if (op.action === 'delete') {
+      const idx = findTargetIdx(op)
+      if (idx >= 0) {
+        const [removed] = state.adjustments.masks.splice(idx, 1)
+        if (state.maskSelected === idx) state.maskSelected = null
+        else if (state.maskSelected !== null && state.maskSelected > idx) state.maskSelected--
+        logs.push(tx(`删除蒙版「${removed.name}」`, `Deleted mask "${removed.name}"`))
+      }
+      continue
+    }
+
+    if (op.action === 'update') {
+      const idx = findTargetIdx(op)
+      if (idx < 0) continue
+      const m = state.adjustments.masks[idx]
+      if (typeof op.enabled === 'boolean') m.enabled = op.enabled
+      if (typeof op.invert === 'boolean') m.invert = op.invert
+      if (typeof op.feather === 'number') m.feather = op.feather
+      if (typeof op.x1 === 'number') m.x1 = op.x1
+      if (typeof op.y1 === 'number') m.y1 = op.y1
+      if (typeof op.x2 === 'number') m.x2 = op.x2
+      if (typeof op.y2 === 'number') m.y2 = op.y2
+      if (typeof op.cx === 'number') m.cx = op.cx
+      if (typeof op.cy === 'number') m.cy = op.cy
+      if (typeof op.radius === 'number') m.radius = op.radius
+      if (typeof op.aspect === 'number') m.aspect = op.aspect
+      if (typeof op.angle === 'number') m.angle = op.angle
+      if (Array.isArray(op.points) && op.points.length >= 3) m.points = op.points
+      if (op.adj && typeof op.adj === 'object') {
+        _mergeAdjInto(m.adj, op.adj, false)
+      }
+      lastTouchedIdx = idx
+      logs.push(tx(`更新蒙版「${m.name}」`, `Updated mask "${m.name}"`))
+      continue
+    }
+
+    // add
+    const kind: MaskKind = (op.kind === 'ai' || op.kind === 'linear' || op.kind === 'radial' || op.kind === 'polygon')
+      ? op.kind
+      : 'radial'
+    const name = op.name?.trim() || `AI 蒙版 ${state.adjustments.masks.length + 1}`
+    let m: MaskState
+    if (kind === 'ai' && op.mask_png) {
+      m = aiMaskPixels(
+        name,
+        (op.ai_target as AiMaskTarget) || 'subject',
+        op.mask_png,
+        op.mask_w ?? 0,
+        op.mask_h ?? 0,
+      )
+    } else {
+      m = defaultMask(kind === 'ai' ? 'radial' : kind, name)
+    }
+    m.enabled = op.enabled !== false
+    m.invert = Boolean(op.invert)
+    if (typeof op.feather === 'number') m.feather = op.feather
+    if (typeof op.x1 === 'number') m.x1 = op.x1
+    if (typeof op.y1 === 'number') m.y1 = op.y1
+    if (typeof op.x2 === 'number') m.x2 = op.x2
+    if (typeof op.y2 === 'number') m.y2 = op.y2
+    if (typeof op.cx === 'number') m.cx = op.cx
+    if (typeof op.cy === 'number') m.cy = op.cy
+    if (typeof op.radius === 'number') m.radius = op.radius
+    if (typeof op.aspect === 'number') m.aspect = op.aspect
+    if (typeof op.angle === 'number') m.angle = op.angle
+    if (Array.isArray(op.points) && op.points.length >= 3) m.points = op.points
+    if (op.adj && typeof op.adj === 'object') {
+      _mergeAdjInto(m.adj, op.adj, false)
+    }
+
+    // 若新增同名 AI 语义蒙版，替换旧的同名 AI 蒙版避免重复叠加
+    const existingSameIdx = m.kind === 'ai' && m.ai_target
+      ? state.adjustments.masks.findIndex((x) => x.kind === 'ai' && x.ai_target === m.ai_target && x.name === m.name)
+      : -1
+    if (existingSameIdx >= 0) {
+      state.adjustments.masks.splice(existingSameIdx, 1, m)
+      lastTouchedIdx = existingSameIdx
+    } else {
+      state.adjustments.masks.push(m)
+      lastTouchedIdx = state.adjustments.masks.length - 1
+    }
+    const tag = op.fallback_reason
+      ? tx('几何回退', 'geometric fallback')
+      : (m.kind === 'ai' ? tx('像素级分割', 'pixel mask') : m.kind)
+    logs.push(tx(`新增蒙版「${m.name}」(${tag})`, `Added mask "${m.name}" (${tag})`))
+  }
+
+  if (lastTouchedIdx !== null && state.adjustments.masks[lastTouchedIdx]) {
+    state.maskSelected = lastTouchedIdx
+    // 隐藏红色蒙版遮罩以便用户直接看到调色效果，切到「蒙版」Tab 时再显示
+    state.maskAdjusting = state.activeTab !== 'mask'
+  }
+  if (commit && logs.length) {
+    notifyCommittedLabeled(tx('AI 蒙版调色', 'AI Mask Grade'))
+  }
+  return logs
 }
 
 // ------------------------------------------------------------ 滤镜（预设 look）
@@ -962,14 +1123,21 @@ export async function autoRule(): Promise<void> {
 
 export async function autoAI(): Promise<void> {
   if (!aiConfigured()) {
-    state.status = '未配置 AI 模型：请在「AI 接口管理」中添加接口并选择模型'
-    openAiSettings()
+    state.status = '未配置 AI 模型：请在「接口设置」中添加语言模型接口'
+    openAiSettings('add-llm')
     return
   }
-  state.status = state.aiIntent ? 'AI 精修中…' : 'AI 精修中…（未填写要求，由模型自选风格）'
-  const r = await api.autoGrade('ai', state.aiConfig, state.aiIntent)
-  applyAdjustmentDict(r.adjustments)
-  state.status = (r.note || '已应用 AI 精修') + `（${r.model}）`
+  state.status = state.aiIntent ? 'AI 精修与局部蒙版分析中…' : 'AI 精修中…（未填写要求，由模型自选风格与局部蒙版）'
+  const r = await api.autoGrade('ai', state.aiConfig, state.aiIntent, {
+    existingMasks: summarizeMasksForAi(),
+    allowMasks: true,
+  })
+  const hasMasks = Array.isArray(r.mask_ops) && r.mask_ops.length > 0
+  applyAdjustmentDict(r.adjustments || {}, !hasMasks)
+  const maskLogs = hasMasks ? applyAiMaskOps(r.mask_ops!, false) : []
+  if (hasMasks) notifyCommittedLabeled(tx('AI 调色+蒙版', 'AI Grade + Masks'))
+  const maskSuffix = maskLogs.length ? ` · ${maskLogs.join('，')}` : ''
+  state.status = (r.note || '已应用 AI 精修') + maskSuffix + `（${r.model}）`
 }
 
 // ------------------------------------------------------------ 取色器（对照旧 PickerPanel 交互）

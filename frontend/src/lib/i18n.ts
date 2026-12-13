@@ -102,7 +102,8 @@ const ZH = {
   'stamp.hintReady': '已设取样源 — 左键拖拽涂抹覆盖；Alt+点击可重新取样，[ / ] 调笔刷大小',
 
   // Right sidebar tabs
-  'tab.basic': '基础',
+  'tab.basic': '颜色',
+  'tab.color': '颜色',
   'tab.tone': '影调',
   'tab.curve': '曲线',
   'tab.grading': '分级',
@@ -377,7 +378,8 @@ const EN: Record<I18nKey, string> = {
   'stamp.hintNeedSrc': 'Alt + Click on the photo to set a clone source (or press "Pick Source")',
   'stamp.hintReady': 'Source set — drag to paint over targets; Alt+Click to re-sample, [ / ] to resize brush',
 
-  'tab.basic': 'Basic',
+  'tab.basic': 'Color',
+  'tab.color': 'Color',
   'tab.tone': 'Tone',
   'tab.curve': 'Curve',
   'tab.grading': 'Grading',

@@ -116,10 +116,29 @@ export interface NativeBridge {
   openImageDialog: () => Promise<string[] | null>
   saveImageDialog: (defaultName: string) => Promise<string | null>
   writeFile: (filePath: string, bytes: Uint8Array) => Promise<boolean>
+  openExternal?: (url: string) => Promise<boolean>
 }
 
 export const native: NativeBridge | null =
   (window as unknown as { fernlensNative?: NativeBridge }).fernlensNative ?? null
+
+export function openExternalUrl(url: string): void {
+  if (native?.openExternal) {
+    void native.openExternal(url)
+  } else {
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
+}
+
+/** Electron：按已知路径直接渲染并写回（用于「文件 → 保存」）。 */
+export async function saveDesktopToPath(adjustments: Adjustments, filePath: string): Promise<string | null> {
+  if (!native || !filePath) return null
+  const ext = (filePath.split('.').pop() || 'png').toLowerCase()
+  const format = ext === 'jpeg' ? 'jpg' : ext
+  const bytes = await renderBytes(adjustments, format)
+  await native.writeFile(filePath, new Uint8Array(bytes))
+  return filePath
+}
 
 /** Electron：原生打开对话框（支持多选）→ 按路径逐张入列（支持 RAW）。 */
 export async function openDesktop(): Promise<string[] | null> {

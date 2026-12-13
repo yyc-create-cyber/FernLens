@@ -213,8 +213,12 @@ def _init():
             ctx = cl.Context([dev])
             prog = cl.Program(ctx, _KERNEL).build()
             _state = {
-                "ctx": ctx, "prog": prog, "queue": cl.CommandQueue(ctx),
-                "bufs": {},   # npix -> 缓冲区组（保留少量，预览/全图来回切换不抖动）
+                "ctx": ctx,
+                "queue": cl.CommandQueue(ctx),
+                "k_process": cl.Kernel(prog, "process_frame"),
+                "k_basic": cl.Kernel(prog, "basic_frame"),
+                "bufs": {},      # npix -> 缓冲区组（保留少量，预览/全图来回切换不抖动）
+                "bufs_f32": {},
                 "desc": f"{dev.name.strip()} ({plat_name})",
             }
             print(f"[FernLens] GPU 加速已启用：{_state['desc']}", flush=True)
@@ -233,24 +237,38 @@ def device_name() -> str:
     return st["desc"] if st else ""
 
 
-def process_simple(params, lin: np.ndarray) -> np.ndarray | None:
-    """处理纯逐像素参数集（白平衡/基础/黑白/曲线/颜色分级），返回 uint8 RGB。
-
-    不可用或失败时返回 None，由 core 回退 CPU 路径。
-    """
+def _exec_gpu(fn, params, lin: np.ndarray, label: str) -> np.ndarray | None:
     st = _init()
     if st is False:
         return None
     try:
         with _lock:
-            return _run(st, params, lin)
+            return fn(st, params, lin)
     except Exception:
         global _fail_logged
         if not _fail_logged:
             _fail_logged = True
             traceback.print_exc()
-            print("[FernLens] GPU 处理失败，本次已回退 CPU", flush=True)
+            print(f"[FernLens] {label}失败，本次已回退 CPU", flush=True)
         return None
+
+
+def _get_bufs(cache: dict, key: int, factory):
+    ent = cache.get(key)
+    if ent is None:
+        if len(cache) >= 3:
+            cache.clear()
+        ent = factory()
+        cache[key] = ent
+    return ent
+
+
+def process_simple(params, lin: np.ndarray) -> np.ndarray | None:
+    """处理纯逐像素参数集（白平衡/基础/黑白/曲线/颜色分级），返回 uint8 RGB。
+
+    不可用或失败时返回 None，由 core 回退 CPU 路径。
+    """
+    return _exec_gpu(_run, params, lin, "GPU 处理")
 
 
 def _basic_scalars(params) -> list:
@@ -322,22 +340,19 @@ def _run(st, params, lin: np.ndarray) -> np.ndarray:
     # ---- 缓冲区（按像素数复用）----
     import pyopencl as cl
     mf = cl.mem_flags
-    bufs = st["bufs"]
-    ent = bufs.get(npix)
-    if ent is None:
-        if len(bufs) >= 3:
-            bufs.clear()
-        ent = (
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=src.nbytes),
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=lut_arr.nbytes),
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=4 * 3 * 4),
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=4 * 4),
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=4 * 4),
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=65536),
-            cl.Buffer(st["ctx"], mf.WRITE_ONLY, size=npix * 3),
-        )
-        bufs[npix] = ent
-    b_src, b_lut, b_off, b_exp, b_kind, b_srgb, b_dst = ent
+    ctx = st["ctx"]
+    b_src, b_lut, b_off, b_exp, b_kind, b_srgb, b_dst = _get_bufs(
+        st["bufs"], npix,
+        lambda: (
+            cl.Buffer(ctx, mf.READ_ONLY, size=src.nbytes),
+            cl.Buffer(ctx, mf.READ_ONLY, size=lut_arr.nbytes),
+            cl.Buffer(ctx, mf.READ_ONLY, size=4 * 3 * 4),
+            cl.Buffer(ctx, mf.READ_ONLY, size=4 * 4),
+            cl.Buffer(ctx, mf.READ_ONLY, size=4 * 4),
+            cl.Buffer(ctx, mf.READ_ONLY, size=65536),
+            cl.Buffer(ctx, mf.WRITE_ONLY, size=npix * 3),
+        ),
+    )
 
     q = st["queue"]
     out = np.empty((h, w, 3), np.uint8)
@@ -347,7 +362,7 @@ def _run(st, params, lin: np.ndarray) -> np.ndarray:
     cl.enqueue_copy(q, b_exp, exp_arr)
     cl.enqueue_copy(q, b_kind, kind_arr)
     cl.enqueue_copy(q, b_srgb, srgb_lut)
-    st["prog"].process_frame(
+    st["k_process"](
         q, ((npix + 255) // 256 * 256,), (256,),
         b_src, b_lut, b_off, b_exp, b_kind, b_srgb, *args, b_dst)
     cl.enqueue_copy(q, out, b_dst, is_blocking=True)
@@ -360,19 +375,7 @@ def process_basic_linear(params, lin: np.ndarray) -> np.ndarray | None:
     给「带效果算子」的渲染路径用：GPU 顶掉 CPU 的 apply_basic，
     效果/曲线/分级/蒙版仍按原有顺序在 CPU 上执行，因此画面语义不变。
     """
-    st = _init()
-    if st is False:
-        return None
-    try:
-        with _lock:
-            return _run_basic(st, params, lin)
-    except Exception:
-        global _fail_logged
-        if not _fail_logged:
-            _fail_logged = True
-            traceback.print_exc()
-            print("[FernLens] GPU 基础影调失败，本次已回退 CPU", flush=True)
-        return None
+    return _exec_gpu(_run_basic, params, lin, "GPU 基础影调")
 
 
 def _run_basic(st, params, lin: np.ndarray) -> np.ndarray:
@@ -382,22 +385,19 @@ def _run_basic(st, params, lin: np.ndarray) -> np.ndarray:
 
     import pyopencl as cl
     mf = cl.mem_flags
-    bufs = st.setdefault("bufs_f32", {})
-    ent = bufs.get(npix)
-    if ent is None:
-        if len(bufs) >= 3:
-            bufs.clear()
-        ent = (
-            cl.Buffer(st["ctx"], mf.READ_ONLY, size=src.nbytes),
-            cl.Buffer(st["ctx"], mf.WRITE_ONLY, size=src.nbytes),
-        )
-        bufs[npix] = ent
-    b_src, b_dst = ent
+    ctx = st["ctx"]
+    b_src, b_dst = _get_bufs(
+        st["bufs_f32"], npix,
+        lambda: (
+            cl.Buffer(ctx, mf.READ_ONLY, size=src.nbytes),
+            cl.Buffer(ctx, mf.WRITE_ONLY, size=src.nbytes),
+        ),
+    )
 
     q = st["queue"]
     out = np.empty((h, w, 3), np.float32)
     cl.enqueue_copy(q, b_src, src)
-    st["prog"].basic_frame(
+    st["k_basic"](
         q, ((npix + 255) // 256 * 256,), (256,),
         b_src, b_dst, np.int32(w), np.int32(h), *_basic_scalars(params))
     cl.enqueue_copy(q, out, b_dst, is_blocking=True)

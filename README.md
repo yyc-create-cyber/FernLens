@@ -37,14 +37,14 @@ FernLens 的AI做的所有事情**最终都会落回原生滑块、RGB 曲线、
 > 准备环境：**Python 3.11+**、**Node.js 18+**（Windows / macOS 通用）
 
 ### 方式一：最省事的桌面“开发/浏览器”直启（Windows）
-如果你已经装好了 Python 和 Node.js，仓库根目录直接双击（或在终端运行）：
+如果你已经装好了 Python 和 Node.js，在仓库根目录的 PowerShell 中执行：
 
-```bat
-run.bat
+```pwsh
+.\run.ps1
 ```
 
-它会自动帮你把 `.venv` 虚拟环境建好、装齐依赖、顺便编译好 `frontend/` 前端静态资源，然后在终端打印出本地地址（形如 `http://127.0.0.1:xxxx/?token=...`），复制进浏览器就能开修！  
-喜一键弹出浏览器窗口的，也可以直接跑start-web.ps1
+它会自动帮你把 `.venv` 虚拟环境建好、装齐依赖、顺便编译好 `frontend/` 前端静态资源，然后在终端打印出本地地址（形如 `http://127.0.0.1:xxxx`），复制进浏览器就能开修！  
+喜欢一键弹出浏览器窗口的，也可以直接跑 `.\start-web.ps1`。
 
 
 ### 方式二：手动编译 & 启动（Windows / macOS / Linux 通吃）
@@ -68,7 +68,7 @@ cd ..
 python server.py --no-auth --port 8642
 ```
 
-> 💡 想体验**带独立窗口 + 原生文件选择器**的 Electron 开发模式？在先编译好 `frontend` 并安装好 `desktop` 依赖后执行：
+> 想体验**带独立窗口 + 原生文件选择器**的 Electron 开发模式？在先编译好 `frontend` 并安装好 `desktop` 依赖后执行：
 > ```pwsh
 > cd desktop && npm install && npm start
 > ```
@@ -90,7 +90,7 @@ chmod +x package.command
 ./package.command
 ```
 
-脚本会自动搞定 `.venv`（跳过用不上的 PySide6 顺便瘦身 150MB）、构建前端、打出本机架构（Apple Silicon `arm64` 或 Intel `x64`）的 `fernlens-server`，再打好 **`FernLens-Setup-<version>-<arch>.dmg`** 和 **`.zip`** 放在 `desktop/release/` 里！
+脚本会自动搞定 `.venv`、构建前端、打出本机架构（Apple Silicon `arm64` 或 Intel `x64`）的 `fernlens-server`，再打好 **`FernLens-Setup-<version>-<arch>.dmg`** 和 **`.zip`** 放在 `desktop/release/` 里！
 
 > 如果国内下载 Electron 二进制较慢，运行脚本前先加两行环境变量镜像：
 > ```bash
@@ -99,7 +99,7 @@ chmod +x package.command
 > ```
  
 
-### 🔓 macOS 首次打开提示“无法验证开发者”怎么办？
+### macOS 首次打开提示“无法验证开发者”怎么办？
 因为开源发布默认未付苹果开发者签名年费，首次拖进 `Applications` 后打不开时：
 - **点按方式**：右键 `FernLens.app` → 选 **打开**；
 - **终端一行搞定**：
@@ -107,14 +107,9 @@ chmod +x package.command
   xattr -dr com.apple.quarantine /Applications/FernLens.app
   ```
 
-（这个是Gemini写的方法，实际上可能有点区别哈）
+
 
 ---
 
-##跑一下自检（可选）
 
-```bash
-python tests.py          # 核心色彩流水线与自动调色自检
-python tests_server.py   # FastAPI 服务端 + 蒙版/渲染逐位一致测试
-```
 

@@ -4,11 +4,13 @@
  */
 import { reactive, toRaw } from 'vue'
 import {
-  Adjustments, CURVE_CHANNELS, GRADING_RANGES, SCALAR_ADJ_FIELDS, TONE_FIELDS, aiMaskPixels,
-  defaultAdjustments,
+  Adjustments, CURVE_CHANNELS, GRADING_RANGES, SCALAR_ADJ_FIELDS, TONE_FIELDS,
+  aiMaskOpPixels, aiMaskPixels, defaultAdjustments, defaultMask, defaultMaskOp,
 } from '@/api/types'
-import type { AdjustmentsLike, AiMaskOp, AiMaskTarget, MaskKind, MaskState, PickerState, WheelState } from '@/api/types'
-import { defaultMask } from '@/api/types'
+import type {
+  AdjustmentsLike, AiMaskOp, AiMaskTarget, MaskKind, MaskOpItem, MaskOpMode,
+  MaskShape, MaskState, PickerState, WheelState,
+} from '@/api/types'
 import * as api from '@/api/client'
 import type { AiConfig, HistData, LibraryItem, LocalModelsStatus, RectNorm, ServerEvent } from '@/api/client'
 import { presetColor, CURVE_CHANNEL_LABELS, RANGE_LABELS } from '@/lib/presets'
@@ -118,6 +120,17 @@ function persistCustomFilters(): void {
   } catch { /* 忽略配额错误 */ }
 }
 
+const ENHANCED_GLASS_KEY = 'fernlens.enhanced-glass'
+function loadEnhancedGlass(): boolean {
+  try {
+    const raw = localStorage.getItem(ENHANCED_GLASS_KEY)
+    if (raw === '0' || raw === 'false') return false
+    return true
+  } catch {
+    return true
+  }
+}
+
 const state = reactive({
   loaded: false,
   busy: false,
@@ -146,10 +159,15 @@ const state = reactive({
   aiIntent: '',
   aiSettingsOpen: false,
   aiSettingsMode: 'hub' as 'hub' | 'add-llm' | 'add-image',
+  aiSettingsTab: 'providers' as 'providers' | 'prefs',
   aiStudioOpen: false,
   prefsOpen: false,
   aiChatOpen: false,
+  aiWindowTab: 'chat' as 'chat' | 'image',
   aiBusy: null as AiMaskTarget | null,
+  // 视图选项：毛玻璃效果增强（深/浅色玻璃外观下放大图片时，在侧栏下方显示高斯虚化后的被遮挡图片区域）
+  enhancedGlass: loadEnhancedGlass(),
+  zoomCommand: { action: 'fit' as 'fit' | 'one' | 'in' | 'out' | 'pct', value: 100, seq: 0 },
   // 本地像素级引擎（SAM2 + U2Net + Depth Anything V2）
   localAI: null as LocalModelsStatus | null,
   // AI 调节景深（Depth Anything V2 光学虚化）
@@ -167,6 +185,8 @@ const state = reactive({
   // 编辑模式（对照旧 PreviewWidget.set_edit_mode / crop / stamp）
   editMode: null as null | 'crop' | 'stamp' | 'mask',
   maskSelected: null as number | null,
+  /** 当前蒙版内选中的增减子区域索引：null = 编辑主蒙版几何，number = 编辑 masks[maskSelected].ops[i] */
+  maskSubSelected: null as number | null,
   // 仿制图章（Photoshop 式画笔仿制 + 对齐/羽化/不透明度）
   stampSource: null as RectNorm | null,
   stampSourcePt: null as [number, number] | null,
@@ -191,7 +211,10 @@ const state = reactive({
   maskHover: false,
   maskReveal: false,
   // 右侧当前激活的面板 Tab（与 App.vue 同步）
-  activeTab: 'light' as 'light' | 'color' | 'effects' | 'filter' | 'curve' | 'grading' | 'mask' | 'picker' | 'history',
+  activeTab: 'light' as 'light' | 'color' | 'mask' | 'effects' | 'filter' | 'stamp' | 'history',
+  // 侧栏子区快速跳转（例如 topbar 菜单点「蒙版 / 取色 / 分级」时自动展开并滚动到位）
+  sidebarSection: '' as string,
+  sidebarSectionSeq: 0,
   // 自定义多边形选点绘制状态
   polyDrawing: false,
   // 历史记录（每图独立；存完整参数快照，可跳到任意一步）
@@ -256,8 +279,12 @@ export async function saveAiIntent(intent: string): Promise<void> {
   await saveAiConfig(next)
 }
 
-export function openAiSettings(mode: 'hub' | 'add-llm' | 'add-image' = 'hub'): void {
+export function openAiSettings(
+  mode: 'hub' | 'add-llm' | 'add-image' = 'hub',
+  tab: 'providers' | 'prefs' = 'providers',
+): void {
   state.aiSettingsMode = mode
+  state.aiSettingsTab = tab
   state.aiSettingsOpen = true
   void initAiConfig()
   void refreshLocalAI()
@@ -270,6 +297,7 @@ export function openAiStudio(): void {
 
 export function closeAiStudio(): void {
   state.aiStudioOpen = false
+  state.dofPicking = false
 }
 
 export function openPrefs(): void {
@@ -280,13 +308,26 @@ export function closePrefs(): void {
   state.prefsOpen = false
 }
 
-/** 打开/关闭右下角 AI 对话框（对话 / 参数 / 生图）。 */
-export function openAiChat(): void {
+/** 打开/关闭 AI 对话与调整窗口（对话与调整 / AI 生图）。 */
+export function openAiChat(tab?: 'chat' | 'image'): void {
+  if (tab) state.aiWindowTab = tab
   state.aiChatOpen = true
+  void refreshLocalAI()
 }
 
 export function closeAiChat(): void {
   state.aiChatOpen = false
+}
+
+export function setEnhancedGlass(on: boolean): void {
+  state.enhancedGlass = on
+  try {
+    localStorage.setItem(ENHANCED_GLASS_KEY, on ? '1' : '0')
+  } catch { /* ignore */ }
+}
+
+export function triggerZoom(action: 'fit' | 'one' | 'in' | 'out' | 'pct', value = 100): void {
+  state.zoomCommand = { action, value, seq: state.zoomCommand.seq + 1 }
 }
 
 let ridCounter = 0
@@ -382,10 +423,10 @@ let previewTimer: ReturnType<typeof setTimeout> | null = null
 let idleTimer: ReturnType<typeof setTimeout> | null = null
 
 /** 参数变化（拖动中）：节流发 preview + 空闲 400ms 后发 full。 */
-export function notifyChanged(): void {
+export function notifyChanged(isMaskGeom = false): void {
   if (!state.loaded) return
   if (!filterApplying && state.maskSelected === null) state.activeFilter = ''
-  if (state.maskSelected !== null && state.activeTab !== 'mask') {
+  if (!isMaskGeom && state.maskSelected !== null) {
     state.maskAdjusting = true
     state.maskReveal = false
   }
@@ -397,10 +438,10 @@ export function notifyChanged(): void {
 }
 
 /** 参数提交（松手/开关切换）：立即全图。 */
-export function notifyCommitted(): void {
+export function notifyCommitted(isMaskGeom = false): void {
   if (!state.loaded) return
   if (!filterApplying && state.maskSelected === null) state.activeFilter = ''
-  if (state.maskSelected !== null && state.activeTab !== 'mask') {
+  if (!isMaskGeom && state.maskSelected !== null) {
     state.maskAdjusting = true
     state.maskReveal = false
   }
@@ -554,6 +595,10 @@ export function jumpToHistory(index: number): void {
     state.adjustments = JSON.parse(step.snap) as Adjustments
     if (state.maskSelected !== null && state.maskSelected >= state.adjustments.masks.length) {
       state.maskSelected = null
+      state.maskSubSelected = null
+    } else if (state.maskSelected !== null && state.maskSubSelected !== null) {
+      const opsLen = state.adjustments.masks[state.maskSelected]?.ops?.length ?? 0
+      if (state.maskSubSelected >= opsLen) state.maskSubSelected = null
     }
     if (state.maskSelected === null && state.editMode === 'mask') state.editMode = null
     state.polyDrawing = false
@@ -620,6 +665,7 @@ function scheduleHistogram(): void {
 function _resetEditState(): void {
   state.editMode = null
   state.maskSelected = null
+  state.maskSubSelected = null
   state.maskAdjusting = false
   state.maskHover = false
   state.maskReveal = false
@@ -1024,8 +1070,9 @@ export function applyAiMaskOps(ops: AiMaskOp[], commit = true): string[] {
 
   if (lastTouchedIdx !== null && state.adjustments.masks[lastTouchedIdx]) {
     state.maskSelected = lastTouchedIdx
-    // 隐藏红色蒙版遮罩以便用户直接看到调色效果，切到「蒙版」Tab 时再显示
-    state.maskAdjusting = state.activeTab !== 'mask'
+    state.maskSubSelected = null
+    // 隐藏红色蒙版遮罩以便用户直接看到调色效果
+    state.maskAdjusting = true
   }
   if (commit && logs.length) {
     notifyCommittedLabeled(tx('AI 蒙版调色', 'AI Mask Grade'))
@@ -1201,9 +1248,9 @@ export async function imagePicked(x: number, y: number): Promise<void> {
   }
 }
 
-export type EditorTab = 'light' | 'color' | 'effects' | 'filter' | 'curve' | 'grading' | 'mask' | 'picker' | 'history'
+export type EditorTab = 'light' | 'color' | 'mask' | 'effects' | 'filter' | 'stamp' | 'history'
 
-// ------------------------------------------------------------ 蒙版（对照旧 ui_window 蒙版面板语义）
+// ------------------------------------------------------------ 蒙版（对照旧 ui_window 蒙版面板语义 + 复合蒙版增减）
 const MASK_KIND_NAMES: Record<MaskKind, string> = {
   linear: '线性渐变', radial: '径向渐变', brush: '画笔', polygon: '多边形', ai: 'AI 识别',
 }
@@ -1214,11 +1261,47 @@ export function setActiveTab(next: EditorTab): void {
   if (state.polyDrawing && next !== 'mask') {
     finishOrDiscardPendingPolygon()
   }
+  const prev = state.activeTab
   state.activeTab = next
+  if (next === 'stamp') {
+    if (state.editMode === 'mask') exitMaskEdit()
+    if (state.editMode === 'crop') cancelCrop()
+    if (state.loaded) {
+      state.editMode = 'stamp'
+      state.stampPickingSource = !state.stampSourcePt
+      state.status = state.stampSourcePt
+        ? tx('单击或拖拽画面从取样点开始覆盖（点击「重选样点」或 Alt+单击可重新取样）', 'Click or drag to clone from sample point (click Re-pick or Alt+Click to change source)')
+        : tx('调整笔刷大小后，在画面上单击选取取样点', 'Adjust brush size, then click on the image to pick a sample point')
+    }
+  } else if (prev === 'stamp' && state.editMode === 'stamp') {
+    state.editMode = null
+    state.stampPickingSource = false
+    state.status = ''
+  }
   if (state.maskSelected !== null) {
     state.maskAdjusting = next !== 'mask'
     if (next === 'mask') state.maskReveal = false
   }
+}
+
+export function openSidebarSection(tab: EditorTab, section = ''): void {
+  setActiveTab(tab)
+  if (section) {
+    state.sidebarSection = section
+    state.sidebarSectionSeq++
+  }
+}
+
+/** 当前选中蒙版里正在编辑的几何目标（null = 主蒙版形状，number = ops[subIdx] 子区域）。 */
+export function activeMaskShape(
+  maskIndex: number | null = state.maskSelected,
+  subIndex: number | null = state.maskSubSelected,
+): MaskShape | null {
+  if (maskIndex === null) return null
+  const m = state.adjustments.masks[maskIndex]
+  if (!m) return null
+  if (subIndex !== null && m.ops && m.ops[subIndex]) return m.ops[subIndex]
+  return m
 }
 
 /** AI 识别目标的显示名（与 auto.AI_MASK_TARGETS 对应）。 */
@@ -1260,6 +1343,7 @@ export async function addAiMask(target: AiMaskTarget): Promise<void> {
       r.mask_png ?? '', r.width ?? 0, r.height ?? 0)
     state.adjustments.masks.push(m)
     state.maskSelected = state.adjustments.masks.length - 1
+    state.maskSubSelected = null
     state.editMode = 'mask'
     state.maskAdjusting = false
     state.polyDrawing = false
@@ -1273,6 +1357,181 @@ export async function addAiMask(target: AiMaskTarget): Promise<void> {
   } finally {
     state.aiBusy = null
   }
+}
+
+/** 为指定蒙版添加/减去一个本地 AI 像素级子区域（SAM2 / U2Net / Depth Anything V2）。 */
+export async function addAiMaskSubRegion(
+  maskIndex: number,
+  op: MaskOpMode,
+  target: AiMaskTarget,
+): Promise<void> {
+  if (!state.loaded || state.aiBusy) return
+  const m = state.adjustments.masks[maskIndex]
+  if (!m) return
+  const isDepth = target === 'depth_near' || target === 'depth_far'
+  const ready = isDepth
+    ? !!(state.localAI?.models?.depth_anything_v2?.ready || state.localAI?.ready)
+    : !!state.localAI?.ready
+  if (!ready) {
+    state.status = tx(
+      '本地蒙版引擎未就绪：请在「AI 功能 → 模型设置」里下载 HuggingFace 本地模型',
+      'Local model engine not ready: download HuggingFace models in AI → Model Settings',
+    )
+    openAiSettings('hub', 'prefs')
+    return
+  }
+  state.aiBusy = target
+  const opLabel = op === 'add' ? tx('添加', 'Add') : tx('减去', 'Subtract')
+  state.status = tx(
+    `AI 识别「${AI_TARGET_NAMES[target]}」以${opLabel}区域中…`,
+    `Detecting ${target} to ${op} mask region…`,
+  )
+  try {
+    const r = await api.aiMask(target)
+    finishOrDiscardPendingPolygon()
+    if (!m.ops) m.ops = []
+    const item = aiMaskOpPixels(
+      op,
+      `AI ${AI_TARGET_NAMES[target]}`,
+      target,
+      r.mask_png ?? '',
+      r.width ?? 0,
+      r.height ?? 0,
+    )
+    m.ops.push(item)
+    state.maskSelected = maskIndex
+    state.maskSubSelected = m.ops.length - 1
+    state.editMode = 'mask'
+    state.maskAdjusting = false
+    state.polyDrawing = false
+    state.status = tx(
+      `已${opLabel}「AI ${AI_TARGET_NAMES[target]}」到蒙版「${m.name}」`,
+      `${opLabel}ed AI ${target} to "${m.name}"`,
+    )
+    notifyCommittedLabeled(`${op === 'add' ? '蒙版添加' : '蒙版减去'} AI ${AI_TARGET_NAMES[target]}`)
+  } catch (err) {
+    state.status = `AI Mask error: ${err instanceof Error ? err.message : err}`
+  } finally {
+    state.aiBusy = null
+  }
+}
+
+/** 为指定蒙版添加/减去一个手动几何子区域（线性/径向/画笔/多边形）。 */
+export function addMaskSubRegion(maskIndex: number, op: MaskOpMode, kind: MaskKind): void {
+  if (!state.loaded) return
+  const m = state.adjustments.masks[maskIndex]
+  if (!m) return
+  finishOrDiscardPendingPolygon()
+  if (!m.ops) m.ops = []
+  const item = defaultMaskOp(op, kind, `${MASK_KIND_NAMES[kind]} ${m.ops.length + 1}`)
+  m.ops.push(item)
+  state.maskSelected = maskIndex
+  state.maskSubSelected = m.ops.length - 1
+  state.editMode = 'mask'
+  state.maskAdjusting = false
+  state.maskReveal = false
+  if (kind === 'polygon') {
+    polyBackupPoints = null
+    state.polyDrawing = true
+    state.status = tx(
+      '点击图片选取多边形顶点（至少 3 个点），点击起点、双击或按「确认」完成',
+      'Click on image to pick polygon vertices (min 3); click start, double-click, or Confirm',
+    )
+    return
+  }
+  state.polyDrawing = false
+  notifyCommitted(true)
+}
+
+/** 把列表中另一个已有蒙版的形状（及其子区域）添加或减去到目标蒙版中。 */
+export function combineExistingMaskInto(
+  targetIndex: number,
+  sourceIndex: number,
+  op: MaskOpMode,
+  removeSource = false,
+): void {
+  const list = state.adjustments.masks
+  const dst = list[targetIndex]
+  const src = list[sourceIndex]
+  if (!dst || !src || targetIndex === sourceIndex) return
+  finishOrDiscardPendingPolygon()
+  if (!dst.ops) dst.ops = []
+  const cloneShapeAsOp = (shape: MaskShape, itemOp: MaskOpMode, name: string): MaskOpItem => ({
+    op: itemOp,
+    kind: shape.kind,
+    name,
+    enabled: true,
+    invert: shape.invert,
+    feather: shape.feather,
+    x1: shape.x1, y1: shape.y1, x2: shape.x2, y2: shape.y2,
+    cx: shape.cx, cy: shape.cy, radius: shape.radius, aspect: shape.aspect, angle: shape.angle,
+    size: shape.size,
+    strokes: shape.strokes.map((s) => s.map(([x, y]) => [x, y] as [number, number])),
+    points: shape.points.map(([x, y]) => [x, y] as [number, number]),
+    ai_target: shape.ai_target,
+    grid: [...shape.grid],
+    grid_w: shape.grid_w,
+    grid_h: shape.grid_h,
+    mask_png: shape.mask_png,
+    mask_w: shape.mask_w,
+    mask_h: shape.mask_h,
+  })
+  dst.ops.push(cloneShapeAsOp(src, op, src.name || MASK_KIND_NAMES[src.kind]))
+  if (src.ops?.length) {
+    for (const sub of src.ops) {
+      if (!sub.enabled) continue
+      const mappedOp: MaskOpMode = op === 'add' ? sub.op : (sub.op === 'add' ? 'subtract' : 'add')
+      dst.ops.push(cloneShapeAsOp(sub, mappedOp, sub.name || MASK_KIND_NAMES[sub.kind]))
+    }
+  }
+  let finalTargetIdx = targetIndex
+  if (removeSource) {
+    list.splice(sourceIndex, 1)
+    if (sourceIndex < targetIndex) finalTargetIdx = targetIndex - 1
+  }
+  state.maskSelected = finalTargetIdx
+  state.maskSubSelected = dst.ops.length - 1
+  state.editMode = 'mask'
+  state.maskAdjusting = false
+  state.status = tx(
+    `已将「${src.name}」${op === 'add' ? '添加到' : '减去自'}「${dst.name}」`,
+    `${op === 'add' ? 'Added' : 'Subtracted'} "${src.name}" ${op === 'add' ? 'to' : 'from'} "${dst.name}"`,
+  )
+  notifyCommittedLabeled(op === 'add' ? tx('合并添加蒙版', 'Add Mask Region') : tx('合并减去蒙版', 'Subtract Mask Region'))
+}
+
+export function selectMaskSubRegion(maskIndex: number, subIndex: number | null): void {
+  if (state.polyDrawing) finishOrDiscardPendingPolygon()
+  state.maskSelected = maskIndex
+  state.maskSubSelected = subIndex
+  state.editMode = 'mask'
+  state.maskAdjusting = false
+  state.maskReveal = false
+}
+
+export function deleteMaskSubRegion(maskIndex: number, subIndex: number): void {
+  const m = state.adjustments.masks[maskIndex]
+  if (!m?.ops || subIndex < 0 || subIndex >= m.ops.length) return
+  if (state.maskSelected === maskIndex && state.maskSubSelected === subIndex) {
+    state.polyDrawing = false
+    polyBackupPoints = null
+  }
+  m.ops.splice(subIndex, 1)
+  if (state.maskSelected === maskIndex && state.maskSubSelected !== null) {
+    if (state.maskSubSelected === subIndex) {
+      state.maskSubSelected = null
+    } else if (state.maskSubSelected > subIndex) {
+      state.maskSubSelected -= 1
+    }
+  }
+  notifyCommitted(true)
+}
+
+export function toggleMaskSubOp(maskIndex: number, subIndex: number): void {
+  const item = state.adjustments.masks[maskIndex]?.ops?.[subIndex]
+  if (!item) return
+  item.op = item.op === 'add' ? 'subtract' : 'add'
+  notifyCommitted(true)
 }
 
 /** AI 景深调节（Depth Anything V2）：画布点选对焦 + 光学散景虚化应用/清除。 */
@@ -1378,8 +1637,9 @@ export async function runDepthRelight(opts: {
     state.adjustments.masks = [...kept, ...res.masks]
     state.maskSelected = kept.length < state.adjustments.masks.length ? kept.length : null
     if (state.maskSelected !== null) {
+      state.maskSubSelected = null
       state.editMode = 'mask'
-      state.maskAdjusting = state.activeTab !== 'mask'
+      state.maskAdjusting = true
     }
     state.polyDrawing = false
     state.status = tx(
@@ -1439,19 +1699,25 @@ export function targetAdj(): AdjustmentsLike {
 function finishOrDiscardPendingPolygon(): void {
   if (!state.polyDrawing) return
   const idx = state.maskSelected
+  const subIdx = state.maskSubSelected
   state.polyDrawing = false
   if (idx !== null) {
     const m = state.adjustments.masks[idx]
-    if (m && m.kind === 'polygon' && m.points.length < 3) {
+    const shape = subIdx !== null ? m?.ops?.[subIdx] : m
+    if (shape && shape.kind === 'polygon' && shape.points.length < 3) {
       if (polyBackupPoints && polyBackupPoints.length >= 3) {
-        m.points = polyBackupPoints
+        shape.points = polyBackupPoints
+      } else if (subIdx !== null && m?.ops) {
+        m.ops.splice(subIdx, 1)
+        state.maskSubSelected = null
       } else {
         state.adjustments.masks.splice(idx, 1)
         state.maskSelected = null
+        state.maskSubSelected = null
         if (state.editMode === 'mask') state.editMode = null
       }
-    } else if (m && m.kind === 'polygon' && m.points.length >= 3) {
-      notifyCommitted()
+    } else if (shape && shape.kind === 'polygon' && shape.points.length >= 3) {
+      notifyCommitted(true)
     }
   }
   polyBackupPoints = null
@@ -1463,6 +1729,7 @@ export function addMask(kind: MaskKind): void {
   const m = defaultMask(kind, `${MASK_KIND_NAMES[kind]} ${state.adjustments.masks.length + 1}`)
   state.adjustments.masks.push(m)
   state.maskSelected = state.adjustments.masks.length - 1
+  state.maskSubSelected = null
   state.editMode = 'mask'
   state.maskAdjusting = false
   state.maskReveal = false
@@ -1476,7 +1743,7 @@ export function addMask(kind: MaskKind): void {
     return
   }
   state.polyDrawing = false
-  notifyCommitted()
+  notifyCommitted(true)
 }
 
 export function selectMask(index: number | null): void {
@@ -1488,6 +1755,7 @@ export function selectMask(index: number | null): void {
   if (state.polyDrawing) {
     const prevIdx = state.maskSelected
     const removedBefore = prevIdx !== null
+      && state.maskSubSelected === null
       && state.adjustments.masks[prevIdx]?.kind === 'polygon'
       && state.adjustments.masks[prevIdx].points.length < 3
       && !(polyBackupPoints && polyBackupPoints.length >= 3)
@@ -1497,11 +1765,12 @@ export function selectMask(index: number | null): void {
     }
   }
   state.maskSelected = index
+  state.maskSubSelected = null
   state.polyDrawing = false
   if (index !== null) {
     state.editMode = 'mask'
     state.pickTarget = null
-    state.maskAdjusting = state.activeTab !== 'mask'
+    state.maskAdjusting = false
     state.maskReveal = false
   } else if (state.editMode === 'mask') {
     state.editMode = null
@@ -1512,6 +1781,7 @@ export function selectMask(index: number | null): void {
 export function exitMaskEdit(): void {
   finishOrDiscardPendingPolygon()
   state.maskSelected = null
+  state.maskSubSelected = null
   state.maskHover = false
   state.maskReveal = false
   state.maskAdjusting = false
@@ -1565,11 +1835,13 @@ export function deleteMask(index: number): void {
   if (state.maskSelected === index) {
     state.polyDrawing = false
     polyBackupPoints = null
+    state.maskSubSelected = null
   }
   list.splice(index, 1)
   if (state.maskSelected !== null) {
     if (state.maskSelected === index) {
       state.maskSelected = list.length ? Math.min(index, list.length - 1) : null
+      state.maskSubSelected = null
     } else if (state.maskSelected > index) {
       state.maskSelected -= 1
     }
@@ -1578,28 +1850,28 @@ export function deleteMask(index: number): void {
       state.maskAdjusting = false
     }
   }
-  notifyCommitted()
+  notifyCommitted(true)
 }
 
 export function undoPolygonPoint(): void {
-  if (!state.polyDrawing || state.maskSelected === null) return
-  const m = state.adjustments.masks[state.maskSelected]
+  if (!state.polyDrawing) return
+  const m = activeMaskShape()
   if (m?.kind === 'polygon' && m.points.length) {
     m.points.pop()
   }
 }
 
 export function clearPolygonPoints(): void {
-  if (!state.polyDrawing || state.maskSelected === null) return
-  const m = state.adjustments.masks[state.maskSelected]
+  if (!state.polyDrawing) return
+  const m = activeMaskShape()
   if (m?.kind === 'polygon') {
     m.points = []
   }
 }
 
 export function confirmPolygonMask(): void {
-  if (!state.polyDrawing || state.maskSelected === null) return
-  const m = state.adjustments.masks[state.maskSelected]
+  if (!state.polyDrawing) return
+  const m = activeMaskShape()
   if (!m || m.kind !== 'polygon' || m.points.length < 3) return
   state.polyDrawing = false
   polyBackupPoints = null
@@ -1608,13 +1880,15 @@ export function confirmPolygonMask(): void {
     `已生成多边形蒙版（${m.points.length} 个顶点），可调整羽化或切换面板进行局部调色`,
     `Polygon mask created (${m.points.length} vertices); adjust feather or switch tabs to grade`,
   )
-  notifyCommitted()
+  notifyCommitted(true)
 }
 
 export function cancelPolygonDrawing(): void {
   if (!state.polyDrawing || state.maskSelected === null) return
   const idx = state.maskSelected
-  const m = state.adjustments.masks[idx]
+  const subIdx = state.maskSubSelected
+  const parent = state.adjustments.masks[idx]
+  const m = subIdx !== null ? parent?.ops?.[subIdx] : parent
   state.polyDrawing = false
   if (polyBackupPoints && polyBackupPoints.length >= 3 && m?.kind === 'polygon') {
     m.points = polyBackupPoints
@@ -1624,20 +1898,27 @@ export function cancelPolygonDrawing(): void {
   }
   polyBackupPoints = null
   if (m?.kind === 'polygon') {
-    state.adjustments.masks.splice(idx, 1)
-    state.maskSelected = null
-    if (state.editMode === 'mask') state.editMode = null
+    if (subIdx !== null && parent?.ops) {
+      parent.ops.splice(subIdx, 1)
+      state.maskSubSelected = null
+    } else {
+      state.adjustments.masks.splice(idx, 1)
+      state.maskSelected = null
+      state.maskSubSelected = null
+      if (state.editMode === 'mask') state.editMode = null
+    }
   }
   state.status = ''
 }
 
-export function redrawPolygonMask(index: number): void {
-  const m = state.adjustments.masks[index]
+export function redrawPolygonMask(index: number, subIndex: number | null = null): void {
+  const m = activeMaskShape(index, subIndex)
   if (!m || m.kind !== 'polygon') return
   finishOrDiscardPendingPolygon()
   polyBackupPoints = m.points.map(([x, y]) => [x, y] as [number, number])
   m.points = []
   state.maskSelected = index
+  state.maskSubSelected = subIndex
   state.editMode = 'mask'
   state.maskAdjusting = false
   state.polyDrawing = true
@@ -1647,24 +1928,24 @@ export function redrawPolygonMask(index: number): void {
   )
 }
 
-/** 蒙版几何变化（视口拖动手柄/端点）：只需 preview；松手时 commit。 */
+/** 蒙版几何变化（视口拖动手柄/端点）：只需 preview；松手时 commit（不自动隐藏蒙版叠加）。 */
 export function maskGeometryChanged(): void {
-  notifyChanged()
+  notifyChanged(true)
 }
 export function maskGeometryCommitted(): void {
-  notifyCommitted()
+  notifyCommitted(true)
 }
 
 // ---- 线性渐变旋转 ----
 /** 线性渐变角度（起点->终点方向，0°=水平向右，逆时针为正，0..360）。 */
-export function linearMaskAngle(m: MaskState): number {
+export function linearMaskAngle(m: MaskShape): number {
   const deg = -Math.atan2(m.y2 - m.y1, m.x2 - m.x1) * 180 / Math.PI
   return (deg + 360) % 360
 }
 
 /** 把线性渐变绕中线中心旋转到绝对角度（保持长度与中心；端点允许出画布）。 */
-export function setLinearMaskAngle(index: number, deg: number): void {
-  const m = state.adjustments.masks[index]
+export function setLinearMaskAngle(index: number, deg: number, subIndex: number | null = state.maskSubSelected): void {
+  const m = activeMaskShape(index, subIndex)
   if (!m || m.kind !== 'linear') return
   const cx = (m.x1 + m.x2) / 2, cy = (m.y1 + m.y2) / 2
   const half = Math.max(Math.hypot(m.x2 - m.x1, m.y2 - m.y1) / 2, 1e-3)
@@ -1673,33 +1954,33 @@ export function setLinearMaskAngle(index: number, deg: number): void {
   m.y1 = cy - Math.sin(rad) * half
   m.x2 = cx + Math.cos(rad) * half
   m.y2 = cy + Math.sin(rad) * half
-  notifyChanged()
+  notifyChanged(true)
 }
 
 /** 相对旋转（键盘 Q/E：±1°，Shift ±15°）。 */
-export function rotateLinearMask(index: number, deltaDeg: number): void {
-  const m = state.adjustments.masks[index]
+export function rotateLinearMask(index: number, deltaDeg: number, subIndex: number | null = state.maskSubSelected): void {
+  const m = activeMaskShape(index, subIndex)
   if (!m || m.kind !== 'linear') return
-  setLinearMaskAngle(index, linearMaskAngle(m) + deltaDeg)
+  setLinearMaskAngle(index, linearMaskAngle(m) + deltaDeg, subIndex)
 }
 
 /** 画笔：笔画即几何，笔画结束提交全图。 */
 export function brushStrokeCommitted(index: number): void {
   void index
-  notifyCommitted()
+  notifyCommitted(true)
 }
-export function undoBrushStroke(index: number): void {
-  const m = state.adjustments.masks[index]
+export function undoBrushStroke(index: number, subIndex: number | null = state.maskSubSelected): void {
+  const m = activeMaskShape(index, subIndex)
   if (m?.strokes.length) {
     m.strokes.pop()
-    notifyCommitted()
+    notifyCommitted(true)
   }
 }
-export function clearBrushStrokes(index: number): void {
-  const m = state.adjustments.masks[index]
+export function clearBrushStrokes(index: number, subIndex: number | null = state.maskSubSelected): void {
+  const m = activeMaskShape(index, subIndex)
   if (m?.strokes.length) {
     m.strokes = []
-    notifyCommitted()
+    notifyCommitted(true)
   }
 }
 
@@ -1716,15 +1997,15 @@ export function setStampSourcePt(pt: [number, number]): void {
   state.stampPickingSource = false
   state.stampOffset = null
   state.status = tx(
-    '已设定仿制取样点：左键拖拽涂抹覆盖（Alt+点击重新取样，[ / ] 调笔刷大小）',
-    'Clone source set: drag to paint over targets (Alt+Click to re-sample, [ / ] resize brush)',
+    '已选取取样点：再次单击或拖拽画面即可从所选位置开始覆盖（[ / ] 调笔刷大小）',
+    'Sample point set: click or drag on the photo to start cloning ([ / ] to resize brush)',
   )
 }
 
 export function toggleStampPicking(): void {
   state.stampPickingSource = !state.stampPickingSource
   if (state.stampPickingSource) {
-    state.status = tx('请在画面上点击设置仿制取样点', 'Click on the image to set clone sample point')
+    state.status = tx('请在画面上单击选取新的取样点', 'Click on the image to pick a new clone source')
   }
 }
 

@@ -260,3 +260,7 @@ exec-approvals.json
 ps-exe.txt
 README.docx
 /CurveEditor.vue
+
+#项目自检脚本
+test.py
+test_server.py

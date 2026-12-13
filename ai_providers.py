@@ -144,72 +144,68 @@ def normalize_thinking_effort(val: Any) -> str:
     return _THINKING_EFFORT_ALIASES.get(s, "")
 
 
+def _pick_first(raw: dict, *keys: str) -> Any:
+    for k in keys:
+        if raw.get(k) is not None:
+            return raw[k]
+    return None
+
+
+def _parse_num(
+    val: Any,
+    lo: float,
+    hi: float,
+    *,
+    as_int: bool = False,
+    min_valid: float | None = None,
+    ndigits: int = 3,
+) -> int | float | None:
+    if val is None or val == "":
+        return None
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return None
+    if n != n:  # NaN
+        return None
+    if as_int:
+        v = int(n)
+        if min_valid is not None and v < min_valid:
+            return None
+        return max(int(lo), min(int(hi), v))
+    if min_valid is not None and n < min_valid:
+        return None
+    return round(max(lo, min(hi, n)), ndigits)
+
+
 def normalize_settings(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     out: dict[str, Any] = {}
     # LLM settings
-    temp = raw.get("temperature")
-    if temp is not None and temp != "":
-        try:
-            v = float(temp)
-            if v == v:
-                out["temperature"] = round(max(0.0, min(2.0, v)), 3)
-        except (TypeError, ValueError):
-            pass
-    max_tok = raw.get("max_tokens") if raw.get("max_tokens") is not None else raw.get("maxTokens")
-    if max_tok is not None and max_tok != "":
-        try:
-            v = int(float(max_tok))
-            if v > 0:
-                out["max_tokens"] = max(64, min(128000, v))
-        except (TypeError, ValueError):
-            pass
-    top_p = raw.get("top_p") if raw.get("top_p") is not None else raw.get("topP")
-    if top_p is not None and top_p != "":
-        try:
-            v = float(top_p)
-            if v == v:
-                out["top_p"] = round(max(0.0, min(1.0, v)), 3)
-        except (TypeError, ValueError):
-            pass
-    timeout = raw.get("timeout")
-    if timeout is not None and timeout != "":
-        try:
-            v = int(float(timeout))
-            if v > 0:
-                out["timeout"] = max(10, min(600, v))
-        except (TypeError, ValueError):
-            pass
-    thinking_effort = normalize_thinking_effort(
-        raw.get("thinking_effort") if raw.get("thinking_effort") is not None else raw.get("thinkingEffort")
-    )
+    for dst, keys, lo, hi, as_int, min_valid in (
+        ("temperature", ("temperature",), 0.0, 2.0, False, None),
+        ("max_tokens", ("max_tokens", "maxTokens"), 64, 128000, True, 1),
+        ("top_p", ("top_p", "topP"), 0.0, 1.0, False, None),
+        ("timeout", ("timeout",), 10, 600, True, 1),
+        ("thinking_budget", ("thinking_budget", "thinkingBudget"), 0, 65536, True, 0),
+    ):
+        v = _parse_num(_pick_first(raw, *keys), lo, hi, as_int=as_int, min_valid=min_valid)
+        if v is not None:
+            out[dst] = v
+    thinking_effort = normalize_thinking_effort(_pick_first(raw, "thinking_effort", "thinkingEffort"))
     if thinking_effort:
         out["thinking_effort"] = thinking_effort
-    thinking_budget = (
-        raw.get("thinking_budget") if raw.get("thinking_budget") is not None else raw.get("thinkingBudget")
-    )
-    if thinking_budget is not None and thinking_budget != "":
-        try:
-            v = int(float(thinking_budget))
-            if v >= 0:
-                out["thinking_budget"] = max(0, min(65536, v))
-        except (TypeError, ValueError):
-            pass
-    sys_prompt = str(raw.get("system_prompt") or raw.get("systemPrompt") or "").strip()[:1000]
-    if sys_prompt:
-        out["system_prompt"] = sys_prompt
-    # Image settings
-    size = str(raw.get("size") or "").strip()[:40]
-    if size:
-        out["size"] = size
-    quality = str(raw.get("quality") or "").strip()[:32]
-    if quality:
-        out["quality"] = quality
-    aspect_ratio = str(raw.get("aspect_ratio") or raw.get("aspectRatio") or "").strip()[:20]
-    if aspect_ratio:
-        out["aspect_ratio"] = aspect_ratio
-    output_format = str(raw.get("output_format") or raw.get("outputFormat") or "").strip().lower()[:16]
+    for dst, keys, limit in (
+        ("system_prompt", ("system_prompt", "systemPrompt"), 1000),
+        ("size", ("size",), 40),
+        ("quality", ("quality",), 32),
+        ("aspect_ratio", ("aspect_ratio", "aspectRatio"), 20),
+    ):
+        text = str(_pick_first(raw, *keys) or "").strip()[:limit]
+        if text:
+            out[dst] = text
+    output_format = str(_pick_first(raw, "output_format", "outputFormat") or "").strip().lower()[:16]
     if output_format in ("png", "jpeg", "jpg", "webp"):
         out["output_format"] = "jpeg" if output_format == "jpg" else output_format
     return out
@@ -468,26 +464,29 @@ def list_candidates(path: str | None = None, role: str | None = None) -> list[di
 # URL 规范化与 HTTP 工具
 # ======================================================================
 
-def _openai_base(base_url: str) -> str:
+def _strip_url_suffixes(base_url: str, suffixes: tuple[str, ...], default_path: str) -> str:
     b = base_url.strip().rstrip("/")
-    for suffix in ("/chat/completions", "/responses", "/images/edits", "/images/generations", "/models"):
+    for suffix in suffixes:
         if b.endswith(suffix):
             b = b[: -len(suffix)].rstrip("/")
     parsed = urllib.parse.urlparse(b)
     if not parsed.path or parsed.path == "/":
-        return b + "/v1"
+        return b + default_path
     return b
 
 
+def _openai_base(base_url: str) -> str:
+    return _strip_url_suffixes(
+        base_url,
+        ("/chat/completions", "/responses", "/images/edits", "/images/generations", "/models"),
+        "/v1",
+    )
+
+
 def _anthropic_base(base_url: str) -> str:
-    b = base_url.strip().rstrip("/")
-    for suffix in ("/messages", "/models"):
-        if b.endswith(suffix):
-            b = b[: -len(suffix)].rstrip("/")
-    if not b.endswith("/v1"):
-        parsed = urllib.parse.urlparse(b)
-        if not parsed.path or parsed.path == "/" or not parsed.path.rstrip("/").endswith("/v1"):
-            b = b + "/v1"
+    b = _strip_url_suffixes(base_url, ("/messages", "/models"), "/v1")
+    if not urllib.parse.urlparse(b).path.rstrip("/").endswith("/v1"):
+        b = b + "/v1"
     return b
 
 
@@ -495,29 +494,21 @@ def _gemini_base(base_url: str) -> str:
     b = base_url.strip().rstrip("/")
     if b.endswith(":generateContent"):
         b = b.rsplit("/models/", 1)[0].rstrip("/")
-    elif b.endswith("/models"):
-        b = b[: -len("/models")].rstrip("/")
-    parsed = urllib.parse.urlparse(b)
-    if not parsed.path or parsed.path == "/":
-        return b + "/v1beta"
-    return b
+    return _strip_url_suffixes(b, ("/models",), "/v1beta")
 
 
 def _dashscope_base(base_url: str) -> str:
-    b = base_url.strip().rstrip("/")
-    for suffix in (
-        "/services/aigc/multimodal-generation/generation",
-        "/services/aigc/image2image/image-synthesis",
-        "/services/aigc/text2image/image-synthesis",
-        "/compatible-mode/v1/models",
-        "/compatible-mode/v1",
-    ):
-        if b.endswith(suffix):
-            b = b[: -len(suffix)].rstrip("/")
-    parsed = urllib.parse.urlparse(b)
-    if not parsed.path or parsed.path == "/":
-        return b + "/api/v1"
-    return b
+    return _strip_url_suffixes(
+        base_url,
+        (
+            "/services/aigc/multimodal-generation/generation",
+            "/services/aigc/image2image/image-synthesis",
+            "/services/aigc/text2image/image-synthesis",
+            "/compatible-mode/v1/models",
+            "/compatible-mode/v1",
+        ),
+        "/api/v1",
+    )
 
 
 def _dashscope_models_url(base_url: str) -> str:
@@ -581,6 +572,14 @@ def _http_json(
 # 1. 拉取模型列表（按接口格式分发）
 # ======================================================================
 
+def _extract_model_ids(data: dict) -> list[str]:
+    return _dedupe_str_list([
+        str(m.get("id", "")).strip()
+        for m in (data.get("data") or [])
+        if isinstance(m, dict) and m.get("id")
+    ])
+
+
 def fetch_models(
     fmt: str,
     base_url: str,
@@ -600,37 +599,25 @@ def fetch_models(
         FORMAT_OPENAI_IMAGE,
         FORMAT_VOLCENGINE_IMAGE,
     ):
-        url = _openai_base(base) + "/models"
-        data = _http_json(url, "GET", {"Authorization": f"Bearer {key}"}, timeout=timeout)
-        ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-        return _dedupe_str_list(ids)
+        data = _http_json(_openai_base(base) + "/models", "GET", {"Authorization": f"Bearer {key}"}, timeout=timeout)
+        return _extract_model_ids(data)
 
     if norm_fmt == FORMAT_DASHSCOPE_IMAGE:
-        url = _dashscope_models_url(base)
-        data = _http_json(url, "GET", {"Authorization": f"Bearer {key}"}, timeout=timeout)
-        ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-        return _dedupe_str_list(ids)
+        data = _http_json(_dashscope_models_url(base), "GET", {"Authorization": f"Bearer {key}"}, timeout=timeout)
+        return _extract_model_ids(data)
 
     if norm_fmt == FORMAT_ANTHROPIC:
-        url = _anthropic_base(base) + "/models"
-        headers = {
-            "x-api-key": key,
-            "anthropic-version": "2023-06-01",
-        }
-        data = _http_json(url, "GET", headers, timeout=timeout)
-        ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-        return _dedupe_str_list(ids)
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        data = _http_json(_anthropic_base(base) + "/models", "GET", headers, timeout=timeout)
+        return _extract_model_ids(data)
 
     if norm_fmt == FORMAT_GEMINI:
-        url = _gemini_base(base) + "/models"
-        data = _http_json(url, "GET", {"x-goog-api-key": key}, timeout=timeout)
-        ids: list[str] = []
-        for m in (data.get("models") or []):
-            if not isinstance(m, dict):
-                continue
-            name = str(m.get("name") or "").strip()
-            if name:
-                ids.append(_clean_gemini_model(name))
+        data = _http_json(_gemini_base(base) + "/models", "GET", {"x-goog-api-key": key}, timeout=timeout)
+        ids = [
+            _clean_gemini_model(str(m.get("name") or "").strip())
+            for m in (data.get("models") or [])
+            if isinstance(m, dict) and str(m.get("name") or "").strip()
+        ]
         return _dedupe_str_list(ids)
 
     raise ValueError(f"不支持的接口格式：{fmt}")
@@ -1010,6 +997,14 @@ def _chat_gemini(
     return "".join(chunks), "\n".join(think_chunks).strip()
 
 
+_CHAT_HANDLERS = {
+    FORMAT_OPENAI_CHAT: _chat_openai_chat,
+    FORMAT_OPENAI_RESPONSES: _chat_openai_responses,
+    FORMAT_ANTHROPIC: _chat_anthropic,
+    FORMAT_GEMINI: _chat_gemini,
+}
+
+
 def chat_completion_detailed(
     ep: dict,
     messages: list[dict],
@@ -1032,13 +1027,8 @@ def chat_completion_detailed(
         if thinking_effort is not None and str(thinking_effort).strip() != ""
         else normalize_thinking_effort(s.get("thinking_effort"))
     )
-    eff_budget: int | None
-    if thinking_budget is not None:
-        eff_budget = max(0, min(65536, int(thinking_budget)))
-    elif s.get("thinking_budget") is not None:
-        eff_budget = max(0, min(65536, int(s["thinking_budget"])))
-    else:
-        eff_budget = None
+    raw_budget = thinking_budget if thinking_budget is not None else s.get("thinking_budget")
+    eff_budget = max(0, min(65536, int(raw_budget))) if raw_budget is not None else None
 
     # 深度思考时适当放宽超时下限，避免长推理被过早中断
     if eff_thinking in ("high", "max") and eff_timeout < 150:
@@ -1049,23 +1039,12 @@ def chat_completion_detailed(
         eff_messages = [{"role": "system", "content": extra_sys}] + eff_messages
 
     fmt = normalize_format(ep.get("format"))
-    if fmt == FORMAT_OPENAI_CHAT:
-        return _chat_openai_chat(
-            ep, eff_messages, eff_timeout, eff_max_tokens, eff_temp, eff_top_p, eff_thinking, eff_budget,
-        )
-    if fmt == FORMAT_OPENAI_RESPONSES:
-        return _chat_openai_responses(
-            ep, eff_messages, eff_timeout, eff_max_tokens, eff_temp, eff_top_p, eff_thinking, eff_budget,
-        )
-    if fmt == FORMAT_ANTHROPIC:
-        return _chat_anthropic(
-            ep, eff_messages, eff_timeout, eff_max_tokens, eff_temp, eff_top_p, eff_thinking, eff_budget,
-        )
-    if fmt == FORMAT_GEMINI:
-        return _chat_gemini(
-            ep, eff_messages, eff_timeout, eff_max_tokens, eff_temp, eff_top_p, eff_thinking, eff_budget,
-        )
-    raise ValueError(f"不支持的对话接口格式：{fmt}")
+    handler = _CHAT_HANDLERS.get(fmt)
+    if handler is None:
+        raise ValueError(f"不支持的对话接口格式：{fmt}")
+    return handler(
+        ep, eff_messages, eff_timeout, eff_max_tokens, eff_temp, eff_top_p, eff_thinking, eff_budget,
+    )
 
 
 def chat_completion(
@@ -1121,6 +1100,23 @@ def _encode_multipart(fields: list[tuple[str, str]], files: list[tuple[str, str,
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
+def _extract_data_image(
+    raw: dict,
+    default_mime: str,
+    timeout: int,
+    label: str,
+) -> tuple[bytes, str]:
+    items = raw.get("data") or []
+    if not items:
+        raise RuntimeError(f"{label}没有返回图像")
+    item = items[0]
+    if isinstance(item.get("b64_json"), str) and item["b64_json"]:
+        return base64.b64decode(item["b64_json"].split(",")[-1]), default_mime
+    if isinstance(item.get("url"), str) and item["url"]:
+        return _download_image_url(item["url"], timeout=timeout)
+    raise RuntimeError(f"{label}返回格式不支持（缺少 b64_json / url）")
+
+
 def _openai_image_edit(
     ep: dict,
     prompt: str,
@@ -1169,17 +1165,8 @@ def _openai_image_edit(
     except Exception as exc:
         raise RuntimeError(_extract_http_error(exc)) from exc
 
-    items = raw.get("data") or []
-    if not items:
-        raise RuntimeError("生图接口没有返回图像")
-    item = items[0]
     out_mime = f"image/{output_format}" if output_format else "image/png"
-    if isinstance(item.get("b64_json"), str) and item["b64_json"]:
-        b64 = item["b64_json"].split(",")[-1]
-        return base64.b64decode(b64), out_mime
-    if isinstance(item.get("url"), str) and item["url"]:
-        return _download_image_url(item["url"], timeout=timeout)
-    raise RuntimeError("生图接口返回格式不支持（缺少 b64_json / url）")
+    return _extract_data_image(raw, out_mime, timeout, "生图接口")
 
 
 def _openai_chat_image_edit(
@@ -1318,16 +1305,7 @@ def _volcengine_image_edit(
             raw = _http_json(url, "POST", headers, body, timeout=timeout)
         else:
             raise
-    items = raw.get("data") or []
-    if not items:
-        raise RuntimeError("字节跳动火山方舟接口没有返回图像")
-    item = items[0]
-    if isinstance(item.get("b64_json"), str) and item["b64_json"]:
-        b64 = item["b64_json"].split(",")[-1]
-        return base64.b64decode(b64), "image/png"
-    if isinstance(item.get("url"), str) and item["url"]:
-        return _download_image_url(item["url"], timeout=timeout)
-    raise RuntimeError("字节跳动火山方舟返回格式不支持（缺少 b64_json / url）")
+    return _extract_data_image(raw, "image/png", timeout, "字节跳动火山方舟接口")
 
 
 def _dashscope_extract_image(data: dict, timeout: int) -> tuple[bytes, str] | None:

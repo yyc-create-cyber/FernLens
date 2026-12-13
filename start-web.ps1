@@ -29,9 +29,9 @@ if (Test-Server) {
 Set-Location $root
 
 if (-not (Test-Path $venvPy)) {
-    # First run: let run.bat create the venv, install deps and build frontend.
-    Start-Process -FilePath 'cmd.exe' `
-        -ArgumentList '/c', "`"$root\run.bat`" --port $Port" `
+    # First run: let run.ps1 create the venv, install deps and build frontend.
+    Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$root\run.ps1`"", '--port', "$Port" `
         -WorkingDirectory $root -WindowStyle Minimized
 } else {
     $dist = Join-Path $root 'frontend\dist\index.html'

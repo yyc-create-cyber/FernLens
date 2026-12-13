@@ -166,23 +166,10 @@ def resolve_config(cfg: dict | None = None, path: str | None = None) -> dict | N
     return ai_providers.resolve_endpoint(cfg, role="llm", path=path)
 
 
-def resolve_candidates(path: str | None = None) -> list:
-    """返回 api.json 中全部已就绪的 (provider, model) 候选列表。"""
-    return ai_providers.list_candidates(path=path)
-
-
 def fetch_models(base: str, key: str, timeout: int = 12,
                  fmt: str = ai_providers.FORMAT_OPENAI_CHAT) -> list:
     """根据接口格式获取可用模型 id 列表；失败抛异常。"""
     return ai_providers.fetch_models(fmt=fmt, base_url=base, api_key=key, timeout=timeout)
-
-
-def _chat(ep: dict, messages: list,
-          timeout: int = 90, max_tokens: int = 2000,
-          temperature: float = 0.3) -> str:
-    """多协议对话调用入口（openai-chat / openai-responses / anthropic / gemini）。"""
-    return ai_providers.chat_completion(
-        ep, messages, timeout=timeout, max_tokens=max_tokens, temperature=temperature)
 
 
 def _no_config_error() -> RuntimeError:
@@ -572,13 +559,13 @@ def _build_messages(
     ]}]
 
 
-def _encode_jpeg(rgb8: np.ndarray, quality: int = 88):
+def _encode_jpeg(rgb8: np.ndarray, quality: int = 88) -> bytes:
     import cv2
     ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb8, cv2.COLOR_RGB2BGR),
                            [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("JPEG 编码失败")
-    return ok, buf.tobytes()
+    return buf.tobytes()
 
 
 # 上传给视觉模型的图像：先降采样再 JPEG 压缩；超过上限则逐次降低尺寸/质量。
@@ -593,7 +580,7 @@ def _image_data_url(rgb8: np.ndarray, max_edge: int = _AI_IMAGE_MAX_EDGE,
     edge, q = int(max_edge), int(quality)
     while True:
         small = core.downscale_max_edge(rgb8, edge)
-        ok, buf = _encode_jpeg(small, q)
+        buf = _encode_jpeg(small, q)
         if len(buf) <= _AI_IMAGE_MAX_BYTES or edge <= 640:
             break
         edge = max(640, int(edge * 0.75))
@@ -844,10 +831,9 @@ def match_reference_color(src_rgb8: np.ndarray, ref_rgb8: np.ndarray,
         if mag < 1.8:
             return {"hue": 0.0, "saturation": 0.0, "luminance": 0.0}
         # Lab (a=红绿, b=黄蓝) 映射到色轮角度 (0°红, 60°黄, 120°绿, 180°青, 240°蓝, 300°品红)
-        hue = (math.degrees(math.atan2(db, da)) * 0.9 + 360.0) % 360.0
         # 校正 Lab b*(90°黄)->HSV 60°黄, -90°蓝->240°蓝 的近似映射
         ang = math.degrees(math.atan2(db, da))
-        hue = (ang if ang >= 0 else ang + 360.0)
+        hue = ang if ang >= 0 else ang + 360.0
         # Lab 0=红(0°), 90=黄(60°), 180=绿(120°), 270=蓝(240°)
         if hue <= 90:
             hue = hue * (60.0 / 90.0)

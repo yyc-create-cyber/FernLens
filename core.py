@@ -1,6 +1,6 @@
 """FernLens 核心：纯 NumPy / OpenCV 图像处理。
 
-本模块不依赖 Qt，输入输出都是 np.ndarray（float32 线性光，HxWx3）。
+输入输出均为 np.ndarray（float32 线性光，HxWx3）。
 内容分区（卷标注释可快速定位）：
   1. 色彩空间工具      2. 参数模型        3. 基础调整
   4. 曲线              5. 颜色分级        6. 取色器
@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import colorsys
 import os
 import threading
 from collections import OrderedDict
@@ -247,11 +246,47 @@ class MaskAdjustments:
 
 
 @dataclass
+class MaskOpItem:
+    """复合蒙版的增减子区域（op='add' 添加区域 | op='subtract' 减去区域）。"""
+
+    op: str = "add"                      # 'add' | 'subtract'
+    kind: str = "linear"                 # 'linear' | 'radial' | 'brush' | 'polygon' | 'ai'
+    name: str = ""
+    enabled: bool = True
+    invert: bool = False
+    feather: float = 30.0
+
+    x1: float = 0.3
+    y1: float = 0.5
+    x2: float = 0.7
+    y2: float = 0.5
+
+    cx: float = 0.5
+    cy: float = 0.5
+    radius: float = 0.30
+    aspect: float = 1.0
+    angle: float = 0.0
+
+    size: float = 12.0
+    strokes: list = field(default_factory=list)
+    points: list = field(default_factory=list)
+
+    ai_target: str = ""
+    grid: list = field(default_factory=list)
+    grid_w: int = 0
+    grid_h: int = 0
+    mask_png: str = ""
+    mask_w: int = 0
+    mask_h: int = 0
+
+
+@dataclass
 class MaskState:
     """一个局部蒙版：linear(线性渐变) / radial(径向渐变) / brush(画笔) / polygon(自定义多边形) / ai(AI 识别)。
 
     几何坐标全部归一化到 0..1（相对图像宽高），便于缩放与传输；
     feather / size 为 0..100 的 UI 档位，渲染时换算成像素。
+    ops 为附加的增减子区域列表（按顺序对主蒙版做加/减合成）。
     """
 
     kind: str = "linear"                 # 'linear' | 'radial' | 'brush' | 'polygon' | 'ai'
@@ -292,12 +327,15 @@ class MaskState:
     mask_w: int = 0
     mask_h: int = 0
 
+    ops: list = field(default_factory=list)
     adj: MaskAdjustments = field(default_factory=MaskAdjustments)
 
     def is_trivial(self) -> bool:
         if (not self.enabled) or self.adj.is_default():
             return True
-        if self.kind == "polygon" and len(self.points) < 3:
+        if self.kind == "polygon" and len(self.points) < 3 and not any(
+            getattr(op, "enabled", True) for op in (self.ops or ())
+        ):
             return True
         return False
 
@@ -987,12 +1025,6 @@ def hue_degrees(color) -> float:
     return float(h[0, 0]) * 360.0
 
 
-def preset_color(hue_deg: float, sat: float = 0.85, val: float = 0.95) -> tuple:
-    """预设色相对应的展示色（0..1 RGB），用于面板色块。"""
-    r, g, b = colorsys.hsv_to_rgb((float(hue_deg) % 360.0) / 360.0, sat, val)
-    return (float(r), float(g), float(b))
-
-
 def sample_patch(rgb8: np.ndarray, x: int, y: int, patch: int = 5):
     """从原图采样一小块的平均颜色，返回 sRGB (r,g,b) 0..1 的 float32 数组。"""
     h, w = rgb8.shape[:2]
@@ -1532,20 +1564,8 @@ def _ai_mask(m: "MaskState", shape) -> np.ndarray:
     return np.clip(mask, 0.0, 1.0)
 
 
-def render_mask(m: "MaskState", shape, max_edge: int | None = None) -> np.ndarray:
-    """渲染蒙版为 (H,W) float32 0..1（已处理反向）。
-
-    max_edge 指定时先在更低分辨率渲染再上采样（蒙版本身平滑，视觉等价但更快），
-    常用于 UI 叠加层显示。
-    """
-    if max_edge:
-        h, w = shape
-        long_edge = max(h, w)
-        if long_edge > max_edge:
-            s = max_edge / float(long_edge)
-            coarse = render_mask(m, (max(1, int(round(h * s))),
-                                     max(1, int(round(w * s)))))
-            return cv2.resize(coarse, (w, h), interpolation=cv2.INTER_LINEAR)
+def _render_single_shape(m, shape) -> np.ndarray:
+    """渲染单个蒙版形状（不应用 invert），返回 (H,W) float32 0..1。"""
     h, w = shape
     if m.kind == "linear":
         mask = _linear_mask(m, shape)
@@ -1559,6 +1579,36 @@ def render_mask(m: "MaskState", shape, max_edge: int | None = None) -> np.ndarra
         mask = _brush_mask(m, shape)
     if mask.shape[:2] != (h, w):
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+    return mask.astype(np.float32)
+
+
+def render_mask(m: "MaskState", shape, max_edge: int | None = None) -> np.ndarray:
+    """渲染蒙版为 (H,W) float32 0..1（依次合成增减子区域 ops 并处理整体反向）。
+
+    max_edge 指定时先在更低分辨率渲染再上采样（蒙版本身平滑，视觉等价但更快），
+    常用于 UI 叠加层显示。
+    """
+    if max_edge:
+        h, w = shape
+        long_edge = max(h, w)
+        if long_edge > max_edge:
+            s = max_edge / float(long_edge)
+            coarse = render_mask(m, (max(1, int(round(h * s))),
+                                     max(1, int(round(w * s)))))
+            return cv2.resize(coarse, (w, h), interpolation=cv2.INTER_LINEAR)
+    mask = _render_single_shape(m, shape)
+    ops = getattr(m, "ops", None)
+    if ops:
+        for sub in ops:
+            if not getattr(sub, "enabled", True):
+                continue
+            sub_m = _render_single_shape(sub, shape)
+            if getattr(sub, "invert", False):
+                sub_m = np.float32(1.0) - sub_m
+            if getattr(sub, "op", "add") == "subtract":
+                mask = np.clip(mask - sub_m, np.float32(0.0), np.float32(1.0))
+            else:
+                mask = np.clip(mask + sub_m, np.float32(0.0), np.float32(1.0))
     if m.invert:
         mask = np.float32(1.0) - mask
     return mask.astype(np.float32)
@@ -1617,8 +1667,7 @@ class MaskRenderer:
             cv2.resize(mask, (width, y1 - y0), interpolation=cv2.INTER_LINEAR)
 
 
-def mask_cache_key(m: "MaskState", shape) -> tuple:
-    """缓存键：只与几何/羽化/反向有关，与调整数值无关。"""
+def _single_shape_cache_key(m, shape) -> tuple:
     h, w = shape
     base = (m.kind, bool(m.invert), round(float(m.feather), 4), h, w)
     if m.kind == "linear":
@@ -1627,7 +1676,6 @@ def mask_cache_key(m: "MaskState", shape) -> tuple:
         return base + (round(m.cx, 5), round(m.cy, 5), round(m.radius, 5),
                        round(m.aspect, 5), round(m.angle, 4))
     if m.kind == "ai":
-        # 掩码内容决定渲染结果；ai_target 只是语义标签，不影响像素
         return base + (int(m.grid_w), int(m.grid_h), tuple(m.grid),
                        hash(m.mask_png) if m.mask_png else 0)
     if m.kind == "polygon":
@@ -1635,6 +1683,19 @@ def mask_cache_key(m: "MaskState", shape) -> tuple:
         return base + (pts,)
     strokes = tuple(tuple((round(x, 5), round(y, 5)) for x, y in s) for s in m.strokes)
     return base + (round(m.size, 4), strokes)
+
+
+def mask_cache_key(m: "MaskState", shape) -> tuple:
+    """缓存键：只与几何/羽化/反向及子区域 ops 有关，与调整数值无关。"""
+    base_key = _single_shape_cache_key(m, shape)
+    ops = getattr(m, "ops", None)
+    if not ops:
+        return base_key
+    ops_key = tuple(
+        (str(getattr(op, "op", "add")), bool(getattr(op, "enabled", True)), _single_shape_cache_key(op, shape))
+        for op in ops
+    )
+    return base_key + ("ops", ops_key)
 
 
 # ---- 蒙版渲染跨任务 LRU ------------------------------------------------
@@ -2170,10 +2231,30 @@ def _remap_ai_mask_png(m: "MaskState", map_point) -> None:
         m.mask_png, m.mask_w, m.mask_h = b64, pw, ph
 
 
+def _remap_single_shape(m, map_point, ratio: float, angle_delta: float,
+                        swap_grid_dims: bool) -> None:
+    if m.kind == "linear":
+        m.x1, m.y1 = map_point(m.x1, m.y1)
+        m.x2, m.y2 = map_point(m.x2, m.y2)
+    elif m.kind == "radial":
+        m.cx, m.cy = map_point(m.cx, m.cy)
+        m.radius = float(np.clip(m.radius * ratio, 0.01, 5.0))
+        m.angle = (float(m.angle) + angle_delta) % 360.0
+    elif m.kind == "ai":
+        _remap_ai_grid(m, map_point, swap_dims=swap_grid_dims)
+        _remap_ai_mask_png(m, map_point)
+    elif m.kind == "polygon":
+        m.points = [tuple(map_point(x, y)) for x, y in (m.points or [])]
+    else:
+        m.strokes = [[tuple(map_point(x, y)) for x, y in s]
+                     for s in m.strokes]
+        m.size = float(np.clip(m.size * ratio, 1.0, 100.0))
+
+
 def remap_mask_geometry(masks, map_point, old_shape, new_shape,
                         angle_delta: float = 0.0,
                         swap_grid_dims: bool = False) -> None:
-    """几何变换后同步蒙版坐标（原地修改蒙版列表）。
+    """几何变换后同步蒙版坐标（原地修改蒙版列表，含复合子区域 ops）。
 
     map_point: (nx, ny) -> (nx', ny')，旧图归一化坐标 -> 新图归一化坐标；
     径向蒙版角度加 angle_delta（屏幕顺时针为正，与 MaskState.angle 同约定；
@@ -2185,22 +2266,9 @@ def remap_mask_geometry(masks, map_point, old_shape, new_shape,
     short_new = max(min(new_shape[0], new_shape[1]), 1)
     ratio = short_old / short_new
     for m in masks:
-        if m.kind == "linear":
-            m.x1, m.y1 = map_point(m.x1, m.y1)
-            m.x2, m.y2 = map_point(m.x2, m.y2)
-        elif m.kind == "radial":
-            m.cx, m.cy = map_point(m.cx, m.cy)
-            m.radius = float(np.clip(m.radius * ratio, 0.01, 5.0))
-            m.angle = (float(m.angle) + angle_delta) % 360.0
-        elif m.kind == "ai":
-            _remap_ai_grid(m, map_point, swap_dims=swap_grid_dims)
-            _remap_ai_mask_png(m, map_point)
-        elif m.kind == "polygon":
-            m.points = [tuple(map_point(x, y)) for x, y in (m.points or [])]
-        else:
-            m.strokes = [[tuple(map_point(x, y)) for x, y in s]
-                         for s in m.strokes]
-            m.size = float(np.clip(m.size * ratio, 1.0, 100.0))
+        _remap_single_shape(m, map_point, ratio, angle_delta, swap_grid_dims)
+        for sub in (getattr(m, "ops", None) or ()):
+            _remap_single_shape(sub, map_point, ratio, angle_delta, swap_grid_dims)
 
 
 def remap_masks_rot90(masks, quarter_turns: int, old_shape) -> tuple:

@@ -6,7 +6,7 @@
  *
  * 跨平台：Windows 用 fernlens-server.exe，macOS/Linux 用无扩展名的同目录二进制；
  * 开发态虚拟环境路径也按平台区分（Scripts/python.exe vs bin/python3）。 */
-const { app, BrowserWindow, dialog, ipcMain, Menu } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron')
 const { spawn, exec } = require('child_process')
 const path = require('path')
 const fs = require('fs')
@@ -228,4 +228,12 @@ ipcMain.handle('save-image-dialog', async (_ev, { defaultName }) => {
 ipcMain.handle('write-file', async (_ev, { filePath, bytes }) => {
   await fs.promises.writeFile(filePath, Buffer.from(bytes))
   return true
+})
+
+ipcMain.handle('open-external', async (_ev, url) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+    await shell.openExternal(url)
+    return true
+  }
+  return false
 })

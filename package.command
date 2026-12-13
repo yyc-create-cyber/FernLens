@@ -47,10 +47,7 @@ fi
 python -m pip install --upgrade pip >/dev/null
 
 echo "[2/5] 安装依赖（含 macOS 可选组件）..."
-# PySide6 只服务旧版桌面 UI 与 tests.py --ui，服务端 sidecar 不 import 它；
-# 排除后能少下 ~150MB，桌面版产物也更小。
-grep -v -i '^PySide6' requirements.txt > /tmp/fernlens-req.txt
-python -m pip install -r /tmp/fernlens-req.txt
+python -m pip install -r requirements.txt
 # 可选组件：失败不阻断基础功能（RAW 解码 / GPU / 本地蒙版）
 python -m pip install rawpy onnxruntime pyinstaller || \
   echo "[提示] rawpy/onnxruntime/pyinstaller 安装失败，稍后功能会相应降级"

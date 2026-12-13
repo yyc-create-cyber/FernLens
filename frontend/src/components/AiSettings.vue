@@ -10,6 +10,7 @@ import { NButton, NInput, NInputNumber, NModal, NSelect, NSlider, NSwitch } from
 import { useEditor, saveAiConfig, refreshLocalAI, initAiConfig } from '@/stores/editor'
 import { isEn, t, tx } from '@/lib/i18n'
 import Icon from '@/components/Icon'
+import ThinkingGauge from '@/components/ThinkingGauge.vue'
 import {
   AI_FORMAT_META,
   AI_STRENGTH_MAX,
@@ -132,15 +133,6 @@ const IMAGE_OUTPUT_FMT_OPTIONS = computed(() => [
 const MAX_TOKENS_QUICK = [1024, 2048, 4096, 8192]
 const THINKING_BUDGET_QUICK = [1024, 4096, 8192, 16384, 24576]
 
-const THINKING_EFFORT_OPTIONS = computed<{ label: string; value: ThinkingEffort }[]>(() => [
-  { value: '', label: tx('自动（默认）', 'Auto') },
-  { value: 'off', label: tx('关闭思考', 'Off') },
-  { value: 'low', label: tx('轻度 (Low)', 'Low') },
-  { value: 'medium', label: tx('中度 (Med)', 'Medium') },
-  { value: 'high', label: tx('深度 (High)', 'High') },
-  { value: 'max', label: tx('极致 (Max)', 'Max') },
-])
-
 // ---- 本地引擎 ----
 const local = computed(() => store.localAI)
 const localReady = computed(() => !!local.value?.ready)
@@ -184,12 +176,14 @@ watch(() => store.aiSettingsOpen, async (open) => {
   if (open) {
     saveErr.value = ''
     saveNotice.value = ''
-    mainTab.value = 'providers'
+    mainTab.value = store.aiSettingsTab || 'providers'
     await initAiConfig()
     draft.value = cloneAiConfig(store.aiConfig)
     if (store.aiSettingsMode === 'add-llm') {
+      mainTab.value = 'providers'
       openAddProvider('llm')
     } else if (store.aiSettingsMode === 'add-image') {
+      mainTab.value = 'providers'
       openAddProvider('image')
     } else {
       view.value = 'hub'
@@ -1027,26 +1021,15 @@ async function onSavePrefs(): Promise<void> {
 
             <!-- 语言模型参数 -->
             <template v-if="editorKind === 'llm'">
-              <!-- 自定义思考深度 -->
+              <!-- 自定义思考深度（Codex 样式仪表盘） -->
               <div class="thinking-box">
-                <div class="setting-head">
-                  <span class="f-label-top">{{ tx('思考深度（Thinking / Reasoning Depth）', 'Thinking / Reasoning Depth') }}</span>
-                  <span class="setting-hint">
-                    {{ tx('适配 OpenAI / Anthropic / Gemini / DeepSeek / 通义等推理参数，不支持的模型自动降级', 'Maps to reasoning_effort / thinking budget; auto-falls back if unsupported') }}
-                  </span>
-                </div>
-                <div class="thinking-pills">
-                  <button
-                    v-for="opt in THINKING_EFFORT_OPTIONS"
-                    :key="opt.value || 'auto'"
-                    type="button"
-                    class="think-pill"
-                    :class="{ on: (editingProvider.settings.thinkingEffort ?? '') === opt.value }"
-                    @click="editingProvider.settings.thinkingEffort = opt.value"
-                  >
-                    {{ opt.label }}
-                  </button>
-                </div>
+                <ThinkingGauge
+                  :model-value="editingProvider.settings.thinkingEffort ?? ''"
+                  @update:model-value="(v: ThinkingEffort) => { if (editingProvider) editingProvider.settings.thinkingEffort = v }"
+                />
+                <span class="setting-hint">
+                  {{ tx('适配 OpenAI / Anthropic / Gemini / DeepSeek / 通义等推理参数，不支持的模型自动降级', 'Maps to reasoning_effort / thinking budget; auto-falls back if unsupported') }}
+                </span>
 
                 <div
                   v-if="editingProvider.settings.thinkingEffort && editingProvider.settings.thinkingEffort !== 'off'"

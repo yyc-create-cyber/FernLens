@@ -5,7 +5,7 @@
   服务端只持有文档像素状态（源图 / 仿制图章工作副本 / 数据版本号）。
 - REST 负责一切"变更"（打开/保存/图章/几何/自动调色），WebSocket 只回传渲染帧。
 - 帧协议（二进制）：[uint32 BE rid][uint8 kind 0=preview 1=full][JPEG bytes]。
-- 任务循环逐字复刻 ui_widgets.ProcessorThread 的语义：
+- 任务循环语义：
   普通任务最新覆盖、urgent（保存）独立槽位、线性光缓存按（数据源, 版本号）失效、
   协作取消只在停服时触发。FERNLENS_SYNC=1 时在提交线程内同步执行（测试用）。
 - 请求 id（rid）由客户端生成并随任务透传回帧头，客户端按 rid 丢弃过期帧；
@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import dataclasses
+import io
 import itertools
 import json
 import os
@@ -38,7 +40,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from core import (Adjustments, CancelledError, GRADING_RANGES, HIST_BINS,
-                  MaskAdjustments, MaskState, PickerState, WheelState,
+                  MaskAdjustments, MaskOpItem, MaskState, PickerState, WheelState,
                   apply_depth_of_field, copy_patch, crop_rotate,
                   depth_focus_preview, downscale_max_edge, hue_degrees,
                   linear_histograms, norm_rect_px, process_linear,
@@ -60,7 +62,7 @@ try:
 except ImportError:
     _HAS_PYOPENCL = False
 
-# 与 ui_window.RAW_EXTENSIONS 相同（不能直接 import：那会拉起 PySide6）
+# RAW 扩展名列表
 RAW_EXTENSIONS = (".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf",
                   ".sr2", ".raw", ".rw2", ".raf", ".orf", ".pef", ".ptx", ".x3f",
                   ".r3d", ".fff", ".erf", ".kdc", ".dcr", ".mef", ".mos", ".mrw")
@@ -140,15 +142,7 @@ def _mask_adjustments_from_dict(raw) -> MaskAdjustments:
     return adj
 
 
-def _mask_from_dict(raw) -> MaskState:
-    raw = raw or {}
-    defaults = MaskState()
-    m = MaskState(kind=str(raw.get("kind") or defaults.kind),
-                  name=str(raw.get("name") or ""),
-                  enabled=bool(raw.get("enabled", True)),
-                  invert=bool(raw.get("invert", False)),
-                  feather=_f(raw.get("feather"), defaults.feather),
-                  size=_f(raw.get("size"), defaults.size))
+def _fill_mask_shape_from_dict(m, raw: dict, defaults) -> None:
     for name in ("x1", "y1", "x2", "y2", "cx", "cy", "radius", "aspect", "angle"):
         if name in raw:
             setattr(m, name, _f(raw[name], getattr(defaults, name)))
@@ -157,7 +151,6 @@ def _mask_from_dict(raw) -> MaskState:
                  for stroke in (raw.get("strokes") or [])]
     m.points = [(float(p[0]), float(p[1])) for p in (raw.get("points") or [])
                 if isinstance(p, (list, tuple)) and len(p) == 2]
-    # AI 蒙版：本地像素掩码（base64 PNG）；旧文档里的网格（'0'/'1' 字符串）仍可读
     if m.kind == "ai":
         try:
             gw = max(0, min(int(raw.get("grid_w") or 0), 512))
@@ -174,7 +167,7 @@ def _mask_from_dict(raw) -> MaskState:
         m.grid_w = gw
         m.grid_h = gh
         png = str(raw.get("mask_png") or "")
-        if png and len(png) <= 4_000_000:               # ~3MB 掩码上限
+        if png and len(png) <= 4_000_000:
             try:
                 mw = max(0, min(int(raw.get("mask_w") or 0), 4096))
                 mh = max(0, min(int(raw.get("mask_h") or 0), 4096))
@@ -182,6 +175,39 @@ def _mask_from_dict(raw) -> MaskState:
                 mw = mh = 0
             if core.decode_mask_png(png).size and mw and mh:
                 m.mask_png, m.mask_w, m.mask_h = png, mw, mh
+
+
+def _mask_op_from_dict(raw) -> MaskOpItem:
+    raw = raw or {}
+    defaults = MaskOpItem()
+    op_str = str(raw.get("op") or "add").strip().lower()
+    if op_str not in ("add", "subtract"):
+        op_str = "add"
+    item = MaskOpItem(
+        op=op_str,
+        kind=str(raw.get("kind") or defaults.kind),
+        name=str(raw.get("name") or ""),
+        enabled=bool(raw.get("enabled", True)),
+        invert=bool(raw.get("invert", False)),
+        feather=_f(raw.get("feather"), defaults.feather),
+        size=_f(raw.get("size"), defaults.size),
+    )
+    _fill_mask_shape_from_dict(item, raw, defaults)
+    return item
+
+
+def _mask_from_dict(raw) -> MaskState:
+    raw = raw or {}
+    defaults = MaskState()
+    m = MaskState(kind=str(raw.get("kind") or defaults.kind),
+                  name=str(raw.get("name") or ""),
+                  enabled=bool(raw.get("enabled", True)),
+                  invert=bool(raw.get("invert", False)),
+                  feather=_f(raw.get("feather"), defaults.feather),
+                  size=_f(raw.get("size"), defaults.size))
+    _fill_mask_shape_from_dict(m, raw, defaults)
+    m.ops = [_mask_op_from_dict(op) for op in (raw.get("ops") or [])
+             if isinstance(op, dict)]
     m.adj = _mask_adjustments_from_dict(raw.get("adj"))
     return m
 
@@ -215,7 +241,7 @@ def masks_to_dict(masks) -> list:
 
 
 # ======================================================================
-# 2. 文档状态（源图 / 图章工作副本 / 几何），对照 ui_window 相应逻辑
+# 2. 文档状态（源图 / 图章工作副本 / 景深 / 几何）
 # ======================================================================
 class Document:
     """当前打开的一幅图像及其像素级修改。参数不在服务端，见模块 docstring。"""
@@ -239,7 +265,7 @@ class Document:
     def open(self, path: str):
         ext = os.path.splitext(path)[1].lower()
         if ext in RAW_EXTENSIONS:
-            rgb = self._load_raw(path)
+            rgb = self._decode_raw(path, label=path)
         else:
             try:
                 data = np.fromfile(path, dtype=np.uint8)     # 兼容中文路径
@@ -256,7 +282,7 @@ class Document:
         """浏览器模式：直接从上传字节打开（RAW 需带扩展名以识别格式）。"""
         self.name = name or self.name
         if ext.lower() in RAW_EXTENSIONS:
-            self._set_source_array(self._load_raw_bytes(data))
+            self._set_source_array(self._decode_raw(io.BytesIO(data)))
             return
         img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         if img is None:
@@ -264,22 +290,22 @@ class Document:
         self._set_source_array(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
     @staticmethod
-    def _load_raw_bytes(data: bytes) -> np.ndarray:
+    def _decode_raw(source, label: str = "") -> np.ndarray:
         if rawpy is None:
             raise RuntimeError("未安装 rawpy，无法打开 RAW。请先执行：pip install rawpy")
         try:
-            import io
-            with rawpy.imread(io.BytesIO(data)) as raw:
+            with rawpy.imread(source) as raw:
                 rgb = raw.postprocess(
-                    use_camera_wb=True,
+                    use_camera_wb=True,                 # 相机白平衡
                     output_color=rawpy.ColorSpace.sRGB,
                     output_bps=8,
-                    no_auto_bright=True,
-                    user_flip=0,
+                    no_auto_bright=True,                # 不做自动提亮，保留原始曝光
+                    user_flip=0,                        # 不做旋转
                     demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
                 )
         except Exception as exc:
-            raise ValueError(f"RAW 解码失败：{exc}") from exc
+            msg = f"RAW 解码失败：{label}\n{exc}" if label else f"RAW 解码失败：{exc}"
+            raise ValueError(msg) from exc
         arr = np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
         if arr.ndim == 2:
             arr = np.stack([arr] * 3, axis=-1)
@@ -296,34 +322,13 @@ class Document:
     def _set_source_array(self, rgb: np.ndarray):
         self.source = np.ascontiguousarray(rgb)
         self.preview_src = downscale_max_edge(self.source, 1200)
-        # 新图像：丢弃图章与景深修改（与 ui_window.load_image 一致）
+        # 新图像：丢弃图章与景深修改
         self.retouch_full = None
         self.retouch_preview = None
         self.clone_ops.clear()
         self.stamp_src_rect = None
         self._clear_dof_state(drop_depth=True)
         self.serial += 1
-
-    @staticmethod
-    def _load_raw(path: str) -> np.ndarray:
-        if rawpy is None:
-            raise RuntimeError("未安装 rawpy，无法打开 RAW。请先执行：pip install rawpy")
-        try:
-            with rawpy.imread(path) as raw:
-                rgb = raw.postprocess(
-                    use_camera_wb=True,                 # 相机白平衡
-                    output_color=rawpy.ColorSpace.sRGB,
-                    output_bps=8,
-                    no_auto_bright=True,                # 不做自动提亮，保留原始曝光
-                    user_flip=0,                        # 不做旋转（EXIF 方向见 README）
-                    demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
-                )
-        except Exception as exc:
-            raise ValueError(f"RAW 解码失败：{path}\n{exc}") from exc
-        arr = np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
-        if arr.ndim == 2:
-            arr = np.stack([arr] * 3, axis=-1)
-        return arr
 
     # ---- 图章与 AI 景深虚化（图章/景深均作用于渲染流水线之前的基底像素）----
     @property
@@ -538,7 +543,7 @@ class Document:
             self.serial += 1
         return self.serial
 
-    # ---- 几何变换（对照 ui_window._apply_crop / _rotate90 / _commit_geometry）----
+    # ---- 几何变换 ----
     def _commit_geometry(self, new_source: np.ndarray):
         self.source = np.ascontiguousarray(new_source)
         self.preview_src = downscale_max_edge(self.source, 1200)
@@ -629,7 +634,7 @@ class Library:
 
 
 # ======================================================================
-# 3. 渲染任务循环——复刻 ui_widgets.ProcessorThread 语义（Qt 信号 -> 回调）
+# 3. 渲染任务循环（后台单线程 + 分级线性光缓存）
 # ======================================================================
 class RenderLoop(threading.Thread):
     """on_frame(arr, rid, is_full) 中的 rid 是任务提交时指定的 client_rid
@@ -771,7 +776,21 @@ class RenderLoop(threading.Thread):
 # ======================================================================
 # 4. FastAPI 应用
 # ======================================================================
-app = FastAPI(title="FernLens Server", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global _asyncio_loop, loop
+    _asyncio_loop = asyncio.get_running_loop()
+    ai_providers.ensure_config_file()
+    if loop is None:
+        loop = RenderLoop(_on_frame, _on_busy, _on_error)
+    try:
+        yield
+    finally:
+        if loop is not None:
+            loop.stop()
+
+
+app = FastAPI(title="FernLens Server", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 _state_lock = threading.Lock()
 library = Library()                     # 多图图库；打开一律入列并选中
@@ -872,7 +891,7 @@ def _on_error(rid, kind, message: str):
 
 
 def _encode_image(arr: np.ndarray, ext: str, quality: int = 95) -> tuple:
-    """uint8 RGB -> (ok, 编码缓冲)。与 ui_window._write_image 相同的格式分支。"""
+    """uint8 RGB -> (ok, 编码缓冲)。"""
     bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
     if ext in (".jpg", ".jpeg"):
         return cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
@@ -886,7 +905,7 @@ def _encode_image(arr: np.ndarray, ext: str, quality: int = 95) -> tuple:
 
 
 def _write_image(arr: np.ndarray, path: str) -> tuple:
-    """与 ui_window._write_image 相同的格式与参数。返回 (ok, error)。"""
+    """编码并写入文件（支持中文路径）。返回 (ok, error)。"""
     try:
         ok, buf = _encode_image(arr, os.path.splitext(path)[1].lower())
         if not ok:
@@ -896,6 +915,32 @@ def _write_image(arr: np.ndarray, path: str) -> tuple:
     except Exception as exc:
         traceback.print_exc()
         return False, f"写入失败：{path}\n{exc}"
+
+
+def _require_doc() -> None:
+    if doc.source is None:
+        raise HTTPException(status_code=400, detail="未打开图像")
+
+
+def _doc_open_response(eid: int) -> dict:
+    h, w = doc.source.shape[:2]
+    return {"id": eid, "name": doc.name, "width": int(w), "height": int(h),
+            "serial": doc.serial, "library": len(library.entries)}
+
+
+def _require_library_entry(image_id: int, status_code: int = 404) -> dict:
+    e = library.get(image_id)
+    if e is None or e["doc"].source is None:
+        raise HTTPException(status_code=status_code, detail="图像不在图库中")
+    return e
+
+
+def _jpeg_response(rgb8: np.ndarray, quality: int, err_detail: str) -> Response:
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb8, cv2.COLOR_RGB2BGR),
+                           [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise HTTPException(status_code=500, detail=err_detail)
+    return Response(content=buf.tobytes(), media_type="image/jpeg")
 
 
 # ------------------------------------------------------------ 请求模型
@@ -1025,10 +1070,7 @@ def api_open(req: OpenReq, _=Depends(_auth)):
         d.open(req.path)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    eid = _add_and_select(d)
-    h, w = doc.source.shape[:2]
-    return {"id": eid, "name": doc.name, "width": int(w), "height": int(h),
-            "serial": doc.serial, "library": len(library.entries)}
+    return _doc_open_response(_add_and_select(d))
 
 
 @app.post("/api/open-upload")
@@ -1043,10 +1085,7 @@ async def api_open_upload(file: UploadFile = File(...), _=Depends(_auth)):
             d.open_bytes(data, ext, name=os.path.splitext(os.path.basename(filename))[0])
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    eid = _add_and_select(d)
-    h, w = doc.source.shape[:2]
-    return {"id": eid, "name": doc.name, "width": int(w), "height": int(h),
-            "serial": doc.serial, "library": len(library.entries)}
+    return _doc_open_response(_add_and_select(d))
 
 
 @app.post("/api/render")
@@ -1056,8 +1095,7 @@ def api_render(req: RenderReq, _=Depends(_auth)):
     Electron 走 /api/save（urgent 槽位 + 服务端直写）；本端点仅在用户点击下载时调用，
     单用户场景下阻塞一次全图渲染可接受。
     """
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     fmt = str(req.format or "png").lower()
     ext = {"jpg": ".jpg", "jpeg": ".jpg", "png": ".png",
            "webp": ".webp", "tif": ".tif", "tiff": ".tif"}.get(fmt)
@@ -1081,8 +1119,7 @@ def api_render(req: RenderReq, _=Depends(_auth)):
 
 @app.post("/api/save")
 def api_save(req: SaveReq, _=Depends(_auth)):
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     path = req.path
     if not os.path.splitext(path)[1]:
         path += ".jpg"
@@ -1167,8 +1204,7 @@ def api_rotate(req: RotateReq, _=Depends(_auth)):
 
 @app.post("/api/pick")
 def api_pick(req: PickReq, _=Depends(_auth)):
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     with _state_lock:
         return doc.image_at(req.x, req.y, req.patch)
 
@@ -1186,9 +1222,7 @@ def api_library(_=Depends(_auth)):
 @app.post("/api/library/select")
 def api_library_select(req: SelectReq, _=Depends(_auth)):
     global doc
-    e = library.get(req.id)
-    if e is None or e["doc"].source is None:
-        raise HTTPException(status_code=400, detail="图像不在图库中")
+    e = _require_library_entry(req.id, status_code=400)
     with _state_lock:
         doc = e["doc"]
     _sync_sources()
@@ -1208,10 +1242,7 @@ def api_library_remove(req: SelectReq, _=Depends(_auth)):
         was_current = e["doc"] is doc
         nid = library.remove(req.id)
         if was_current:
-            if nid is None:
-                doc = Document()
-            else:
-                doc = library.get(nid)["doc"]
+            doc = Document() if nid is None else library.get(nid)["doc"]
     if was_current:
         _sync_sources()
     return {"images": library.listing(_current_id())}
@@ -1220,35 +1251,21 @@ def api_library_remove(req: SelectReq, _=Depends(_auth)):
 @app.get("/api/library/{image_id}/thumb")
 def api_library_thumb(image_id: int, _=Depends(_auth)):
     """胶片条缩略图（最长边 240 JPEG）。前端以 ?v=serial 作为缓存失效。"""
-    e = library.get(image_id)
-    if e is None or e["doc"].source is None:
-        raise HTTPException(status_code=404, detail="图像不在图库中")
-    small = downscale_max_edge(e["doc"].active_full, 240)
-    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(small, cv2.COLOR_RGB2BGR),
-                           [cv2.IMWRITE_JPEG_QUALITY, 82])
-    if not ok:
-        raise HTTPException(status_code=500, detail="缩略图编码失败")
-    return Response(content=buf.tobytes(), media_type="image/jpeg")
+    e = _require_library_entry(image_id)
+    return _jpeg_response(downscale_max_edge(e["doc"].active_full, 240), 82, "缩略图编码失败")
 
 
 @app.get("/api/library/{image_id}/original")
 def api_library_original(image_id: int, _=Depends(_auth)):
     """当前源图 JPEG（对比原图用——路径打开/Electron 模式前端拿不到 File）。"""
-    e = library.get(image_id)
-    if e is None or e["doc"].source is None:
-        raise HTTPException(status_code=404, detail="图像不在图库中")
-    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(e["doc"].source, cv2.COLOR_RGB2BGR),
-                           [cv2.IMWRITE_JPEG_QUALITY, 90])
-    if not ok:
-        raise HTTPException(status_code=500, detail="原图编码失败")
-    return Response(content=buf.tobytes(), media_type="image/jpeg")
+    e = _require_library_entry(image_id)
+    return _jpeg_response(e["doc"].source, 90, "原图编码失败")
 
 
 @app.post("/api/auto")
 def api_auto(req: dict, _=Depends(_auth)):
     mode = str(req.get("mode") or "rule")
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     if mode == "rule":
         d = auto.suggest_rule(doc.source)
         return {"adjustments": d or {}, "note": "", "model": "rule"}
@@ -1407,8 +1424,7 @@ def api_mask_ai(req: AiMaskReq, _=Depends(_auth)):
     只走本地像素级分割（SAM 2.1 + U²-Net）：图像不出本机、免费、无需配置端点。
     未识别到目标映射 400，运行环境/模型问题映射 501/502。
     """
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     with _state_lock:                       # 快照，识别期间允许换图
         src = np.array(doc.source, copy=True)
     try:
@@ -1446,8 +1462,7 @@ def api_ai_models_progress(_=Depends(_auth)):
 @app.post("/api/ai/depth-relight")
 def api_ai_depth_relight(req: DepthRelightReq, _=Depends(_auth)):
     """AI 景深立体调色：本地 Depth Anything V2 深度图 -> 前景/远景非破坏性蒙版与调色。"""
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     with _state_lock:
         src = np.array(doc.active_full, copy=True)
     try:
@@ -1464,8 +1479,7 @@ def api_ai_depth_relight(req: DepthRelightReq, _=Depends(_auth)):
 @app.post("/api/ai/dof/pick")
 def api_ai_dof_pick(req: DepthDofPickReq, _=Depends(_auth)):
     """AI 景深对焦取点：按画布归一化坐标采样 Depth Anything V2 深度与焦平面预览。"""
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     try:
         with _state_lock:
             return doc.pick_dof_focus(req.x, req.y, dof_range=req.dof_range)
@@ -1479,8 +1493,7 @@ def api_ai_dof_pick(req: DepthDofPickReq, _=Depends(_auth)):
 @app.post("/api/ai/dof")
 def api_ai_dof(req: DepthDofReq, _=Depends(_auth)):
     """AI 调节景深：本地 Depth Anything V2 深度估计 + 光学景深散景渲染。"""
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     try:
         with _state_lock:
             res = doc.apply_dof(
@@ -1515,8 +1528,7 @@ async def api_ai_color_match(
     _=Depends(_auth),
 ):
     """AI 参考仿色：从上传参考图或图库参考图提取影调与色彩风格参数。"""
-    if doc.source is None:
-        raise HTTPException(status_code=400, detail="未打开图像")
+    _require_doc()
     with _state_lock:
         src = np.array(doc.active_full, copy=True)
         ref_arr = None
@@ -1617,23 +1629,8 @@ def _free_port() -> int:
     return port
 
 
-@app.on_event("startup")
-async def _startup():
-    global _asyncio_loop, loop
-    _asyncio_loop = asyncio.get_event_loop()
-    ai_providers.ensure_config_file()
-    if loop is None:
-        loop = RenderLoop(_on_frame, _on_busy, _on_error)
-
-
-@app.on_event("shutdown")
-async def _shutdown():
-    if loop is not None:
-        loop.stop()
-
-
 def main():
-    global _token, loop
+    global _token
     ai_providers.ensure_config_file()
     parser = argparse.ArgumentParser(description="FernLens 本地服务端")
     parser.add_argument("--port", type=int, default=0, help="监听端口（0=自动）")

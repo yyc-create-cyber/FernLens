@@ -35,9 +35,7 @@ jobs:
           python -m venv .venv
           . .venv/bin/activate
           python -m pip install --upgrade pip
-          # PySide6 只用于旧版桌面 UI / UI 测试，sidecar 不 import，跳过省时间
-          grep -v -i '^PySide6' requirements.txt > /tmp/req.txt
-          python -m pip install -r /tmp/req.txt
+          python -m pip install -r requirements.txt
           python -m pip install rawpy onnxruntime pyinstaller
           python -m pip install pyopencl || echo "pyopencl 安装失败：GPU 关闭，回退 CPU"
 

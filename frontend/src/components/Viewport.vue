@@ -11,18 +11,28 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useEditor, imagePicked, pickDofFocusAt, setStampSourcePt, stampBrushRadiusNorm,
          adjustStampSize, applyStampStroke,
          maskGeometryChanged, maskGeometryCommitted, brushStrokeCommitted,
-         constrainCropRect, setLinearMaskAngle,
+         constrainCropRect, setLinearMaskAngle, activeMaskShape,
          maskOverlayVisible,
          confirmPolygonMask, cancelPolygonDrawing, undoPolygonPoint, clearPolygonPoints,
          setViewEdge, requestDetail } from '@/stores/editor'
 import Icon from '@/components/Icon'
-import { t, tx } from '@/lib/i18n'
+import { t } from '@/lib/i18n'
 import { getCanvasPalette, themeId } from '@/lib/theme'
-import type { MaskState } from '@/api/types'
+import type { MaskShape, MaskState } from '@/api/types'
+
+const props = withDefaults(defineProps<{ sidebarOverlayWidth?: number }>(), {
+  sidebarOverlayWidth: 0,
+})
 
 const store = useEditor()
 const wrap = ref<HTMLDivElement | null>(null)
 const canvas = ref<HTMLCanvasElement | null>(null)
+
+function visibleWidth(): number {
+  const el = wrap.value
+  if (!el) return 0
+  return Math.max(40, el.clientWidth - (props.sidebarOverlayWidth || 0))
+}
 
 const view = reactive({ manual: false, zoom: 1, x: 0, y: 0 })
 const zoomPct = ref(100)
@@ -33,13 +43,13 @@ interface CropRect { x0: number; y0: number; x1: number; y1: number }
 
 type Drag =
   | { kind: 'pan'; lastX: number; lastY: number }
-  | { kind: 'mask-line'; index: number; which: 0 | 1 | 2 }   // 0=起点线 1=中线 2=终点线
-  | { kind: 'mask-line-rotate'; index: number }              // 线性渐变旋转手柄
-  | { kind: 'mask-radial-center'; index: number }
-  | { kind: 'mask-radial-scale'; index: number; axis: 'long' | 'short' }
-  | { kind: 'mask-radial-rotate'; index: number }
-  | { kind: 'mask-brush'; index: number; strokeIndex: number }
-  | { kind: 'mask-poly-vertex'; index: number; vertexIndex: number }
+  | { kind: 'mask-line'; index: number; subIndex: number | null; which: 0 | 1 | 2 }   // 0=起点线 1=中线 2=终点线
+  | { kind: 'mask-line-rotate'; index: number; subIndex: number | null }              // 线性渐变旋转手柄
+  | { kind: 'mask-radial-center'; index: number; subIndex: number | null }
+  | { kind: 'mask-radial-scale'; index: number; subIndex: number | null; axis: 'long' | 'short' }
+  | { kind: 'mask-radial-rotate'; index: number; subIndex: number | null }
+  | { kind: 'mask-brush'; index: number; subIndex: number | null; strokeIndex: number }
+  | { kind: 'mask-poly-vertex'; index: number; subIndex: number | null; vertexIndex: number }
   | { kind: 'crop-move'; start: { x: number; y: number }; orig: CropRect }
   | { kind: 'crop-handle'; handle: string; start: { x: number; y: number }; orig: CropRect }
   | { kind: 'stamp-brush'; srcStart: [number, number]; dstStart: [number, number]; points: [number, number][] }
@@ -160,13 +170,14 @@ function displayFrame(): { bmp: ImageBitmap; w: number; h: number } | null {
 function fitScale(): number {
   const el = wrap.value
   const d = displayFrame()
-  if (!el || !d || el.clientWidth < 4 || el.clientHeight < 4) return 1
-  return Math.min(el.clientWidth / d.w, el.clientHeight / d.h)
+  const vw = visibleWidth()
+  if (!el || !d || vw < 4 || el.clientHeight < 4) return 1
+  return Math.min(vw / d.w, el.clientHeight / d.h)
 }
 
 function fitOffsets(z: number, d: { w: number; h: number }): { x: number; y: number } {
   const el = wrap.value!
-  return { x: (el.clientWidth - d.w * z) / 2, y: (el.clientHeight - d.h * z) / 2 }
+  return { x: (visibleWidth() - d.w * z) / 2, y: (el.clientHeight - d.h * z) / 2 }
 }
 
 function curTransform(): { z: number; ox: number; oy: number } {
@@ -192,7 +203,7 @@ function shortSide(d: { w: number; h: number }): number {
 }
 
 // ------------------------------------------------------------ 蒙版几何
-function radialGeom(m: MaskState, d: { w: number; h: number }) {
+function radialGeom(m: MaskShape, d: { w: number; h: number }) {
   const short = shortSide(d)
   const R = Math.max(m.radius, 0.01) * short
   const asp = Math.max(m.aspect, 0.05)
@@ -200,7 +211,7 @@ function radialGeom(m: MaskState, d: { w: number; h: number }) {
 }
 
 /** LR 式线性渐变：起点/终点/中点 + 轴向单位向量 + 垂直向量（图像像素空间）。 */
-function linearGeom(m: MaskState, d: { w: number; h: number }) {
+function linearGeom(m: MaskShape, d: { w: number; h: number }) {
   const p1 = { x: m.x1 * d.w, y: m.y1 * d.h }
   const p2 = { x: m.x2 * d.w, y: m.y2 * d.h }
   const dx = p2.x - p1.x, dy = p2.y - p1.y
@@ -217,7 +228,7 @@ function lineRotateHandleImg(g: ReturnType<typeof linearGeom>, z: number): { x: 
   return { x: g.p2.x + g.u.x * r, y: g.p2.y + g.u.y * r }
 }
 
-function maskPinPoint(m: MaskState, d: { w: number; h: number }): { x: number; y: number } {
+function maskPinPoint(m: MaskShape, d: { w: number; h: number }): { x: number; y: number } {
   if (m.kind === 'linear') {
     return { x: (m.x1 + m.x2) / 2 * d.w, y: (m.y1 + m.y2) / 2 * d.h }
   }
@@ -249,12 +260,252 @@ function maskPinPoint(m: MaskState, d: { w: number; h: number }): { x: number; y
  *  像素级掩码（mask_png，base64 PNG）与 VLM 网格（grid）统一处理；
  *  按蒙版对象 + 签名缓存，redraw 每帧触发时不重复构建。 */
 const aiCanvasCache = new WeakMap<object, { sig: string; canvas: HTMLCanvasElement }>()
+const aiAlphaCache = new WeakMap<object, { sig: string; canvas: HTMLCanvasElement }>()
 const pngImageCache = new Map<string, HTMLImageElement>()
 
 /** 红色叠加强度（alpha）：统一 0..255 与 rgba(255,56,56,0.42)。 */
 const TINT_ALPHA_NORM = 0.42
 const TINT_ALPHA = Math.round(255 * TINT_ALPHA_NORM)
 let maskTintCv: HTMLCanvasElement | null = null
+let compMaskCv: HTMLCanvasElement | null = null
+let subMaskCv: HTMLCanvasElement | null = null
+
+/** 任意掩码来源 -> 白色 alpha 画布（用于复合蒙版加减合成）。 */
+function whiteAlphaMask(src: CanvasImageSource, w: number, h: number, invert = false): HTMLCanvasElement {
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')!
+  ctx.drawImage(src, 0, 0, w, h)
+  const data = ctx.getImageData(0, 0, w, h)
+  for (let k = 0; k < w * h; k++) {
+    const v = invert ? 255 - data.data[k * 4] : data.data[k * 4]
+    data.data[k * 4] = 255
+    data.data[k * 4 + 1] = 255
+    data.data[k * 4 + 2] = 255
+    data.data[k * 4 + 3] = v
+  }
+  ctx.putImageData(data, 0, 0)
+  return c
+}
+
+function aiMaskAlphaCanvas(m: MaskShape, applyInvert: boolean): HTMLCanvasElement | null {
+  const inv = applyInvert && m.invert ? 1 : 0
+  if (m.mask_png && m.mask_w > 0 && m.mask_h > 0) {
+    const sig = `apng:${m.mask_w}x${m.mask_h}:${inv}:${m.mask_png.length}:${m.mask_png.slice(-48)}`
+    const hit = aiAlphaCache.get(m)
+    if (hit && hit.sig === sig) return hit.canvas
+    const imgKey = `png:${m.mask_w}x${m.mask_h}:${m.mask_png.length}:${m.mask_png.slice(-48)}`
+    let img = pngImageCache.get(imgKey)
+    if (!img) {
+      img = new Image()
+      img.onload = () => redraw()
+      img.src = `data:image/png;base64,${m.mask_png}`
+      pngImageCache.set(imgKey, img)
+      return null
+    }
+    if (!img.complete || !img.naturalWidth) return null
+    const canvas = whiteAlphaMask(img, m.mask_w, m.mask_h, Boolean(inv))
+    aiAlphaCache.set(m, { sig, canvas })
+    return canvas
+  }
+  if (m.grid_w <= 0 || m.grid_h <= 0 || !m.grid.length) return null
+  const sig = `agrid:${m.grid_w}x${m.grid_h}:${inv}:${m.grid.join('')}`
+  const hit = aiAlphaCache.get(m)
+  if (hit && hit.sig === sig) return hit.canvas
+  const c = document.createElement('canvas')
+  c.width = m.grid_w
+  c.height = m.grid_h
+  const ctx = c.getContext('2d')
+  if (!ctx) return null
+  const img = ctx.createImageData(m.grid_w, m.grid_h)
+  for (let j = 0; j < m.grid_h; j++) {
+    const row = m.grid[j] || ''
+    for (let i = 0; i < m.grid_w; i++) {
+      const k = (j * m.grid_w + i) * 4
+      const active = inv ? row[i] !== '1' : row[i] === '1'
+      if (active) {
+        img.data[k] = 255; img.data[k + 1] = 255; img.data[k + 2] = 255; img.data[k + 3] = 255
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  aiAlphaCache.set(m, { sig, canvas: c })
+  return c
+}
+
+/** 将单个蒙版形状绘制为白色 alpha 图（用于复合加减合成）。 */
+function renderShapeAlpha(
+  tctx: CanvasRenderingContext2D,
+  cw: number,
+  ch: number,
+  d: { w: number; h: number },
+  s: MaskShape,
+  z: number,
+  applyInvert: boolean,
+): void {
+  tctx.setTransform(1, 0, 0, 1, 0, 0)
+  tctx.globalCompositeOperation = 'source-over'
+  tctx.filter = 'none'
+  tctx.clearRect(0, 0, cw, ch)
+  const { ox, oy } = curTransform()
+  const inv = applyInvert && s.invert
+
+  if (s.kind === 'linear') {
+    const g = linearGeom(s, d)
+    const s1 = imgToScreen(g.p1.x, g.p1.y)
+    const lenS = g.len * z
+    const fpxS = s.feather / 100 * lenS * 0.5
+    const halfS = Math.max(lenS - 2 * fpxS, 0) / 2
+    const spanS = lenS - 2 * halfS
+    const gx0 = s1.x + g.u.x * halfS
+    const gy0 = s1.y + g.u.y * halfS
+    const gx1 = s1.x + g.u.x * (halfS + Math.max(spanS, 1))
+    const gy1 = s1.y + g.u.y * (halfS + Math.max(spanS, 1))
+    const grad = tctx.createLinearGradient(gx0, gy0, gx1, gy1)
+    const stops = spanS < 1
+      ? [[0, 0], [0.499, 0], [0.501, 1], [1, 1]]
+      : [[0, 0], [0.25, 0.15625], [0.5, 0.5], [0.75, 0.84375], [1, 1]]
+    for (const [pos, val] of stops) {
+      const a = Math.max(0, Math.min(1, inv ? 1 - val : val))
+      grad.addColorStop(pos, `rgba(255,255,255,${a.toFixed(3)})`)
+    }
+    tctx.fillStyle = grad
+    tctx.fillRect(ox, oy, d.w * z, d.h * z)
+    return
+  }
+
+  if (s.kind === 'radial') {
+    const g = radialGeom(s, d)
+    const c = imgToScreen(g.cx, g.cy)
+    const f = Math.min(1, Math.max(0, s.feather / 100))
+    const r0 = Math.max(0, 1 - f)
+    tctx.save()
+    tctx.translate(c.x, c.y)
+    tctx.rotate(g.angRad)
+    tctx.scale(Math.max(g.rx * z, 1e-3), Math.max(g.ry * z, 1e-3))
+    if (f <= 0.001) {
+      tctx.fillStyle = 'rgba(255,255,255,1)'
+      if (!inv) {
+        tctx.beginPath(); tctx.arc(0, 0, 1, 0, Math.PI * 2); tctx.fill()
+      } else {
+        const maxR = Math.hypot(d.w * z, d.h * z) / Math.max(Math.min(g.rx, g.ry) * z, 1e-3) + 2
+        tctx.beginPath(); tctx.rect(-maxR, -maxR, maxR * 2, maxR * 2); tctx.arc(0, 0, 1, 0, Math.PI * 2, true); tctx.fill()
+      }
+    } else {
+      const grad = tctx.createRadialGradient(0, 0, r0, 0, 0, 1)
+      const stops = [[0, 1], [0.25, 0.84375], [0.5, 0.5], [0.75, 0.15625], [1, 0]]
+      for (const [pos, val] of stops) {
+        const a = Math.max(0, Math.min(1, inv ? 1 - val : val))
+        grad.addColorStop(pos, `rgba(255,255,255,${a.toFixed(3)})`)
+      }
+      tctx.fillStyle = grad
+      if (!inv) {
+        tctx.beginPath(); tctx.arc(0, 0, 1, 0, Math.PI * 2); tctx.fill()
+      } else {
+        const maxR = Math.hypot(d.w * z, d.h * z) / Math.max(Math.min(g.rx, g.ry) * z, 1e-3) + 2
+        tctx.fillRect(-maxR, -maxR, maxR * 2, maxR * 2)
+      }
+    }
+    tctx.restore()
+    return
+  }
+
+  if (s.kind === 'ai') {
+    const src = aiMaskAlphaCanvas(s, applyInvert)
+    if (src) {
+      tctx.imageSmoothingEnabled = true
+      const p0 = imgToScreen(0, 0)
+      const p1 = imgToScreen(d.w, d.h)
+      tctx.drawImage(src, p0.x, p0.y, p1.x - p0.x, p1.y - p0.y)
+    }
+    return
+  }
+
+  const fpx = Math.min(s.feather / 100 * shortSide(d) * 0.15, 160) * z
+  const blurPx = Math.min(80, fpx * 0.55)
+  if ('filter' in tctx && blurPx >= 0.5) {
+    tctx.filter = `blur(${blurPx.toFixed(1)}px)`
+  }
+  tctx.fillStyle = '#ffffff'
+  tctx.strokeStyle = '#ffffff'
+  if (s.kind === 'polygon') {
+    if (s.points.length >= 3) {
+      tctx.beginPath()
+      s.points.forEach(([nx, ny], k) => {
+        const p = imgToScreen(nx * d.w, ny * d.h)
+        if (k === 0) tctx.moveTo(p.x, p.y); else tctx.lineTo(p.x, p.y)
+      })
+      tctx.closePath()
+      tctx.fill()
+    }
+  } else {
+    const radius = s.size / 100 * shortSide(d) * 0.5
+    tctx.lineCap = 'round'
+    tctx.lineJoin = 'round'
+    tctx.lineWidth = Math.max(3, radius * 2 * z)
+    for (const stroke of s.strokes) {
+      if (!stroke.length) continue
+      tctx.beginPath()
+      stroke.forEach(([nx, ny], k) => {
+        const p = imgToScreen(nx * d.w, ny * d.h)
+        if (k === 0) tctx.moveTo(p.x, p.y); else tctx.lineTo(p.x, p.y)
+      })
+      if (stroke.length === 1) {
+        const p = imgToScreen(stroke[0][0] * d.w, stroke[0][1] * d.h)
+        tctx.lineTo(p.x + 0.01, p.y)
+      }
+      tctx.stroke()
+    }
+  }
+  tctx.filter = 'none'
+  if (inv) {
+    tctx.globalCompositeOperation = 'source-out'
+    tctx.fillStyle = '#ffffff'
+    tctx.fillRect(0, 0, cw, ch)
+    tctx.globalCompositeOperation = 'source-over'
+  }
+}
+
+/** 复合蒙版（主区域 + 增减子区域 ops）红色叠加绘制。 */
+function drawCompositeMaskTint(
+  ctx: CanvasRenderingContext2D,
+  d: { w: number; h: number },
+  m: MaskState,
+  z: number,
+): void {
+  const el = wrap.value
+  if (!el) return
+  const cw = Math.max(1, Math.round(el.clientWidth))
+  const ch = Math.max(1, Math.round(el.clientHeight))
+  if (!compMaskCv) compMaskCv = document.createElement('canvas')
+  if (!subMaskCv) subMaskCv = document.createElement('canvas')
+  if (compMaskCv.width !== cw || compMaskCv.height !== ch) {
+    compMaskCv.width = cw; compMaskCv.height = ch
+  }
+  if (subMaskCv.width !== cw || subMaskCv.height !== ch) {
+    subMaskCv.width = cw; subMaskCv.height = ch
+  }
+  const cctx = compMaskCv.getContext('2d')!
+  const sctx = subMaskCv.getContext('2d')!
+  renderShapeAlpha(cctx, cw, ch, d, m, z, false)
+  for (const sub of m.ops || []) {
+    if (!sub.enabled) continue
+    renderShapeAlpha(sctx, cw, ch, d, sub, z, true)
+    cctx.globalCompositeOperation = sub.op === 'subtract' ? 'destination-out' : 'lighter'
+    cctx.drawImage(subMaskCv, 0, 0)
+  }
+  cctx.globalCompositeOperation = m.invert ? 'source-out' : 'source-in'
+  cctx.fillStyle = '#ff3838'
+  cctx.fillRect(0, 0, cw, ch)
+  cctx.globalCompositeOperation = 'source-over'
+
+  ctx.save()
+  clipToImage(ctx, d)
+  ctx.globalAlpha = TINT_ALPHA_NORM
+  ctx.drawImage(compMaskCv, 0, 0, cw, ch)
+  ctx.restore()
+}
 
 /** 任意掩码来源 -> 红色着色画布（掩码亮度 -> alpha，支持反向）。 */
 function tintMask(src: CanvasImageSource, w: number, h: number, invert = false): HTMLCanvasElement {
@@ -478,6 +729,102 @@ function clipToImage(ctx: CanvasRenderingContext2D, d: { w: number; h: number })
   ctx.clip()
 }
 
+function drawShapeHandles(
+  ctx: CanvasRenderingContext2D,
+  d: { w: number; h: number },
+  shape: MaskShape,
+  z: number,
+  isDrawingPoly: boolean,
+  accentColor = '#e2e2e2',
+): void {
+  if (shape.kind === 'linear') {
+    const g = linearGeom(shape, d)
+    ctx.save()
+    clipToImage(ctx, d)
+    ctx.strokeStyle = accentColor === '#e2e2e2' ? 'rgba(255,255,255,0.92)' : accentColor
+    ctx.lineWidth = 1.6
+    for (const c of [g.p1, g.mid, g.p2]) {
+      const s = imgToScreen(c.x, c.y)
+      ctx.beginPath()
+      ctx.moveTo(s.x - g.v.x * g.L * z, s.y - g.v.y * g.L * z)
+      ctx.lineTo(s.x + g.v.x * g.L * z, s.y + g.v.y * g.L * z)
+      ctx.stroke()
+    }
+    ctx.restore()
+    for (const c of [g.p1, g.mid, g.p2]) {
+      const s = imgToScreen(c.x, c.y)
+      drawHandle(ctx, s.x, s.y, accentColor)
+    }
+    const rh = imgToScreen(g.p2.x + g.u.x * 26 / z, g.p2.y + g.u.y * 26 / z)
+    drawHandle(ctx, rh.x, rh.y, '#f0a030')
+  } else if (shape.kind === 'radial') {
+    const g = radialGeom(shape, d)
+    const c = imgToScreen(g.cx, g.cy)
+    ctx.strokeStyle = accentColor
+    ctx.lineWidth = 1.6
+    ctx.beginPath()
+    ctx.ellipse(c.x, c.y, g.rx * z, g.ry * z, g.angRad, 0, Math.PI * 2)
+    ctx.stroke()
+    const dirX = Math.cos(g.angRad), dirY = Math.sin(g.angRad)
+    const longP = { x: c.x + dirX * g.rx * z, y: c.y + dirY * g.rx * z }
+    const shortP = { x: c.x - dirY * g.ry * z, y: c.y + dirX * g.ry * z }
+    const rotP = { x: c.x + dirX * (g.rx * z + 22), y: c.y + dirY * (g.rx * z + 22) }
+    drawHandle(ctx, c.x, c.y, accentColor)
+    drawHandle(ctx, longP.x, longP.y, '#4a9eff')
+    drawHandle(ctx, shortP.x, shortP.y, '#4a9eff')
+    drawHandle(ctx, rotP.x, rotP.y, '#f0a030')
+  } else if (shape.kind === 'polygon') {
+    const pts = shape.points || []
+    if (pts.length) {
+      ctx.save()
+      ctx.strokeStyle = accentColor === '#e2e2e2' ? 'rgba(255,255,255,0.92)' : accentColor
+      ctx.lineWidth = 1.6
+      ctx.beginPath()
+      pts.forEach(([nx, ny], k) => {
+        const p = imgToScreen(nx * d.w, ny * d.h)
+        if (k === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y)
+      })
+      if (!isDrawingPoly && pts.length >= 3) ctx.closePath()
+      ctx.stroke()
+
+      if (isDrawingPoly && mouseImg) {
+        const last = imgToScreen(pts[pts.length - 1][0] * d.w, pts[pts.length - 1][1] * d.h)
+        const cur = imgToScreen(mouseImg.x, mouseImg.y)
+        ctx.setLineDash([4, 4])
+        ctx.strokeStyle = 'rgba(255,255,255,0.72)'
+        ctx.beginPath()
+        ctx.moveTo(last.x, last.y)
+        ctx.lineTo(cur.x, cur.y)
+        if (pts.length >= 2) {
+          const first = imgToScreen(pts[0][0] * d.w, pts[0][1] * d.h)
+          ctx.lineTo(first.x, first.y)
+        }
+        ctx.stroke()
+        ctx.setLineDash([])
+      }
+      ctx.restore()
+
+      const nearStart = isDrawingPoly && pts.length >= 3 && mouseImg
+        && dist(mouseImg, { x: pts[0][0] * d.w, y: pts[0][1] * d.h }) < (12 / z)
+      pts.forEach(([nx, ny], k) => {
+        const p = imgToScreen(nx * d.w, ny * d.h)
+        const color = k === 0 && isDrawingPoly && pts.length >= 3
+          ? (nearStart ? '#34d399' : '#f0a030')
+          : accentColor
+        drawHandle(ctx, p.x, p.y, color)
+      })
+    }
+  } else if (shape.kind === 'brush') {
+    if (mouseImg) {
+      const p = imgToScreen(mouseImg.x, mouseImg.y)
+      const r = (shape.size / 100 * shortSide(d) * 0.5) * z
+      ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(3, r), 0, Math.PI * 2)
+      ctx.strokeStyle = accentColor === '#e2e2e2' ? 'rgba(255,255,255,0.8)' : accentColor
+      ctx.lineWidth = 1.4; ctx.stroke()
+    }
+  }
+}
+
 // ------------------------------------------------------------ 蒙版叠加绘制
 function drawMaskOverlay(ctx: CanvasRenderingContext2D, d: { w: number; h: number }): void {
   const masks = store.adjustments.masks
@@ -488,113 +835,40 @@ function drawMaskOverlay(ctx: CanvasRenderingContext2D, d: { w: number; h: numbe
     const selected = i === store.maskSelected && store.editMode === 'mask'
     const showOverlay = selected && store.maskOverlay          // 几何手柄：选中即可见
     const showTint = selected && maskOverlayVisible()          // 红色氛围：选中始终显示，调参/退出时不显示
+    const hasOps = Boolean(m.ops && m.ops.length > 0)
 
-    if (m.kind === 'linear') {
-      const g = linearGeom(m, d)
-      if (showTint) drawLinearMaskTint(ctx, d, m, g, z)
-      if (!showOverlay) {
-        if (!showTint) drawPin(ctx, i, maskPinPoint(m, d))
-        continue
-      }
-      ctx.save()
-      clipToImage(ctx, d)
-      ctx.strokeStyle = 'rgba(255,255,255,0.92)'
-      ctx.lineWidth = 1.6
-      for (const c of [g.p1, g.mid, g.p2]) {
-        const s = imgToScreen(c.x, c.y)
-        ctx.beginPath()
-        ctx.moveTo(s.x - g.v.x * g.L * z, s.y - g.v.y * g.L * z)
-        ctx.lineTo(s.x + g.v.x * g.L * z, s.y + g.v.y * g.L * z)
-        ctx.stroke()
-      }
-      ctx.restore()
-      for (const c of [g.p1, g.mid, g.p2]) {
-        const s = imgToScreen(c.x, c.y)
-        drawHandle(ctx, s.x, s.y, '#e2e2e2')
-      }
-      // 旋转手柄：终点外侧（橙色，与径向旋转手柄同约定）
-      const rh = imgToScreen(g.p2.x + g.u.x * 26 / z, g.p2.y + g.u.y * 26 / z)
-      drawHandle(ctx, rh.x, rh.y, '#f0a030')
-    } else if (m.kind === 'radial') {
-      const g = radialGeom(m, d)
-      if (showTint) drawRadialMaskTint(ctx, d, m, g, z)
-      if (!showOverlay) {
-        if (!showTint) drawPin(ctx, i, maskPinPoint(m, d))
-        continue
-      }
-      const c = imgToScreen(g.cx, g.cy)
-      ctx.strokeStyle = '#e2e2e2'
-      ctx.lineWidth = 1.6
-      ctx.beginPath()
-      ctx.ellipse(c.x, c.y, g.rx * z, g.ry * z, g.angRad, 0, Math.PI * 2)
-      ctx.stroke()
-      const dirX = Math.cos(g.angRad), dirY = Math.sin(g.angRad)
-      const longP = { x: c.x + dirX * g.rx * z, y: c.y + dirY * g.rx * z }
-      const shortP = { x: c.x - dirY * g.ry * z, y: c.y + dirX * g.ry * z }
-      const rotP = { x: c.x + dirX * (g.rx * z + 22), y: c.y + dirY * (g.rx * z + 22) }
-      drawHandle(ctx, c.x, c.y, '#e2e2e2')
-      drawHandle(ctx, longP.x, longP.y, '#4a9eff')
-      drawHandle(ctx, shortP.x, shortP.y, '#4a9eff')
-      drawHandle(ctx, rotP.x, rotP.y, '#f0a030')
-    } else if (m.kind === 'polygon') {
-      const isDrawing = selected && store.polyDrawing
-      const pts = m.points || []
-      if ((showTint || (isDrawing && store.maskOverlay)) && pts.length >= 3) {
-        drawSoftMaskTint(ctx, d, m, (tctx) => {
-          tctx.beginPath()
-          pts.forEach(([nx, ny], k) => {
-            const p = imgToScreen(nx * d.w, ny * d.h)
-            if (k === 0) tctx.moveTo(p.x, p.y); else tctx.lineTo(p.x, p.y)
-          })
-          tctx.closePath()
-          tctx.fill()
-        })
-      }
-      if (isDrawing || showOverlay) {
-        if (pts.length) {
-          ctx.save()
-          ctx.strokeStyle = 'rgba(255,255,255,0.92)'
-          ctx.lineWidth = 1.6
-          ctx.beginPath()
-          pts.forEach(([nx, ny], k) => {
-            const p = imgToScreen(nx * d.w, ny * d.h)
-            if (k === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y)
-          })
-          if (!isDrawing && pts.length >= 3) ctx.closePath()
-          ctx.stroke()
+    if (!selected) {
+      drawPin(ctx, i, maskPinPoint(m, d))
+      continue
+    }
 
-          if (isDrawing && mouseImg) {
-            const last = imgToScreen(pts[pts.length - 1][0] * d.w, pts[pts.length - 1][1] * d.h)
-            const cur = imgToScreen(mouseImg.x, mouseImg.y)
-            ctx.setLineDash([4, 4])
-            ctx.strokeStyle = 'rgba(255,255,255,0.72)'
-            ctx.beginPath()
-            ctx.moveTo(last.x, last.y)
-            ctx.lineTo(cur.x, cur.y)
-            if (pts.length >= 2) {
-              const first = imgToScreen(pts[0][0] * d.w, pts[0][1] * d.h)
-              ctx.lineTo(first.x, first.y)
-            }
-            ctx.stroke()
-            ctx.setLineDash([])
-          }
-          ctx.restore()
+    const activeShape = activeMaskShape(i, store.maskSubSelected) ?? m
+    const activeOp = store.maskSubSelected !== null ? m.ops?.[store.maskSubSelected]?.op : null
+    const handleAccent = activeOp === 'add' ? '#4ade80' : activeOp === 'subtract' ? '#f87171' : '#e2e2e2'
+    const isDrawingPoly = store.polyDrawing && activeShape.kind === 'polygon'
 
-          const nearStart = isDrawing && pts.length >= 3 && mouseImg
-            && dist(mouseImg, { x: pts[0][0] * d.w, y: pts[0][1] * d.h }) < (12 / z)
-          pts.forEach(([nx, ny], k) => {
-            const p = imgToScreen(nx * d.w, ny * d.h)
-            const color = k === 0 && isDrawing && pts.length >= 3
-              ? (nearStart ? '#34d399' : '#f0a030')
-              : '#e2e2e2'
-            drawHandle(ctx, p.x, p.y, color)
+    // 1. 红色蒙版覆盖（含复合加减子区域）
+    if (showTint || (isDrawingPoly && store.maskOverlay)) {
+      if (hasOps) {
+        drawCompositeMaskTint(ctx, d, m, z)
+      } else if (m.kind === 'linear') {
+        drawLinearMaskTint(ctx, d, m, linearGeom(m, d), z)
+      } else if (m.kind === 'radial') {
+        drawRadialMaskTint(ctx, d, m, radialGeom(m, d), z)
+      } else if (m.kind === 'polygon') {
+        const pts = m.points || []
+        if (pts.length >= 3) {
+          drawSoftMaskTint(ctx, d, m, (tctx) => {
+            tctx.beginPath()
+            pts.forEach(([nx, ny], k) => {
+              const p = imgToScreen(nx * d.w, ny * d.h)
+              if (k === 0) tctx.moveTo(p.x, p.y); else tctx.lineTo(p.x, p.y)
+            })
+            tctx.closePath()
+            tctx.fill()
           })
         }
-      } else if (!showTint && pts.length) {
-        drawPin(ctx, i, maskPinPoint(m, d))
-      }
-    } else if (m.kind === 'ai') {
-      if (showTint) {
+      } else if (m.kind === 'ai') {
         const src = aiMaskCanvas(m)
         if (src) {
           ctx.save()
@@ -605,11 +879,7 @@ function drawMaskOverlay(ctx: CanvasRenderingContext2D, d: { w: number; h: numbe
           ctx.drawImage(src, p0.x, p0.y, p1.x - p0.x, p1.y - p0.y)
           ctx.restore()
         }
-      }
-      if (!showTint) drawPin(ctx, i, maskPinPoint(m, d))
-    } else {
-      // 画笔：选中始终显示红色半透明氛围，调参/退出时不显示
-      if (showTint && (m.strokes.length || m.invert)) {
+      } else if (m.strokes.length || m.invert) {
         const radius = m.size / 100 * shortSide(d) * 0.5
         drawSoftMaskTint(ctx, d, m, (tctx) => {
           tctx.lineCap = 'round'
@@ -630,17 +900,13 @@ function drawMaskOverlay(ctx: CanvasRenderingContext2D, d: { w: number; h: numbe
           }
         })
       }
-      if (selected) {
-        if (mouseImg && (showTint || showOverlay)) {
-          const p = imgToScreen(mouseImg.x, mouseImg.y)
-          const r = (m.size / 100 * shortSide(d) * 0.5) * z
-          ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(3, r), 0, Math.PI * 2)
-          ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 1.2; ctx.stroke()
-        }
-        if (!showTint && m.strokes.length) drawPin(ctx, i, maskPinPoint(m, d))
-      } else {
-        drawPin(ctx, i, maskPinPoint(m, d))
-      }
+    }
+
+    // 2. 当前选中形状（主蒙版或增减子区域）的几何交互手柄
+    if (showOverlay || isDrawingPoly) {
+      drawShapeHandles(ctx, d, activeShape, z, isDrawingPoly, handleAccent)
+    } else if (!showTint) {
+      drawPin(ctx, i, maskPinPoint(activeShape, d))
     }
   }
 }
@@ -754,26 +1020,57 @@ function redraw(): void {
   const d = displayFrame()
   if (!d) return
   const { z, ox, oy } = curTransform()
+  const vw = visibleWidth()
+  const fit = fitScale()
+  const isGlassTheme = themeId.value === 'light' || themeId.value === 'dark'
+  const isZoomedIn = view.manual && z > fit * 1.005
+  const showSidebarBlur = props.sidebarOverlayWidth > 0 && store.enhancedGlass && isGlassTheme && isZoomedIn
 
   zoomPct.value = Math.round(z * 100)
-  reportViewEdge(z, cw, ch, dpr)
+  reportViewEdge(z, vw, ch, dpr)
   // 草稿帧被拉伸显示时（位图比目标矩形小）也必须平滑，否则会看到马赛克
   ctx.imageSmoothingEnabled = z < 2 || d.bmp.width < d.w * z - 1
   ctx.imageSmoothingQuality = 'high'
-  if (store.editMode === 'crop' && store.cropAngle) {
-    const c = imgToScreen(d.w / 2, d.h / 2)
+
+  const drawMainPhoto = () => {
+    if (store.editMode === 'crop' && store.cropAngle) {
+      const c = imgToScreen(d.w / 2, d.h / 2)
+      ctx.save()
+      ctx.translate(c.x, c.y)
+      ctx.rotate(-store.cropAngle * Math.PI / 180)
+      ctx.drawImage(d.bmp, -d.w * z / 2, -d.h * z / 2, d.w * z, d.h * z)
+      ctx.restore()
+    } else {
+      ctx.drawImage(d.bmp, ox, oy, d.w * z, d.h * z)
+    }
+  }
+
+  // 主可视区：清晰渲染图像
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(0, 0, vw, ch)
+  ctx.clip()
+  drawMainPhoto()
+  ctx.restore()
+
+  // 毛玻璃效果增强：图片放大且为深/浅色玻璃外观时，在侧栏覆盖区域显示高斯虚化处理过的被盖住图片部分
+  if (showSidebarBlur && cw > vw) {
     ctx.save()
-    ctx.translate(c.x, c.y)
-    ctx.rotate(-store.cropAngle * Math.PI / 180)
-    ctx.drawImage(d.bmp, -d.w * z / 2, -d.h * z / 2, d.w * z, d.h * z)
+    ctx.beginPath()
+    ctx.rect(vw, 0, cw - vw, ch)
+    ctx.clip()
+    if ('filter' in ctx) ctx.filter = 'blur(22px) saturate(1.25)'
+    drawMainPhoto()
+    ctx.filter = 'none'
     ctx.restore()
-  } else {
-    ctx.drawImage(d.bmp, ox, oy, d.w * z, d.h * z)
   }
 
   // Subtle frame border so light-themed white photos on white canvas have clear edges
   if (themeId.value !== 'dark') {
     ctx.save()
+    ctx.beginPath()
+    ctx.rect(0, 0, vw, ch)
+    ctx.clip()
     ctx.strokeStyle = pal.curveBorder
     ctx.lineWidth = 1
     ctx.strokeRect(ox - 0.5, oy - 0.5, d.w * z + 1, d.h * z + 1)
@@ -816,7 +1113,14 @@ function redraw(): void {
     // Draw Photoshop-style double-ring brush cursor at pointer
     if (mouseImg) {
       const mp = imgToScreen(mouseImg.x, mouseImg.y)
-      if (store.stampPickingSource || altDown) {
+      if (!store.stampSourcePt || store.stampPickingSource || altDown) {
+        ctx.save()
+        ctx.setLineDash([4, 3])
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)'
+        ctx.lineWidth = 1.4
+        ctx.beginPath(); ctx.arc(mp.x, mp.y, rPx, 0, Math.PI * 2); ctx.stroke()
+        ctx.setLineDash([])
+        ctx.restore()
         drawCrosshair(ctx, mp.x, mp.y, '#38bdf8', 'PICK')
       } else {
         ctx.save()
@@ -866,19 +1170,23 @@ function zoomAt(cx: number, cy: number, factor: number): void {
 }
 
 function zoomFit(): void { view.manual = false; redraw() }
-function zoomOneToOne(): void {
+function zoomToScale(targetZ: number): void {
   const d = displayFrame()
-  if (!d) return
-  const el = wrap.value!
-  view.zoom = 1
-  view.x = (el.clientWidth - d.w) / 2
-  view.y = (el.clientHeight - d.h) / 2
+  const el = wrap.value
+  if (!d || !el) return
+  const z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZ))
+  view.zoom = z
+  view.x = (visibleWidth() - d.w * z) / 2
+  view.y = (el.clientHeight - d.h * z) / 2
   view.manual = true
   redraw()
 }
+function zoomOneToOne(): void {
+  zoomToScale(1)
+}
 function zoomStep(factor: number): void {
   const el = wrap.value
-  if (el) zoomAt(el.clientWidth / 2, el.clientHeight / 2, factor)
+  if (el) zoomAt(visibleWidth() / 2, el.clientHeight / 2, factor)
 }
 
 // ------------------------------------------------------------ 交互
@@ -915,18 +1223,13 @@ function onPointerDown(e: PointerEvent): void {
   if (store.editMode === 'stamp') {
     const img = screenToImg(lp.x, lp.y)
     const pt: [number, number] = [img.x / d.w, img.y / d.h]
-    if (e.altKey || store.stampPickingSource) {
+    // 尚未选样点 / 处于重选样点状态 / 按住 Alt：单击直接选取取样点
+    if (e.altKey || store.stampPickingSource || !store.stampSourcePt) {
       setStampSourcePt(pt)
       redraw()
       return
     }
-    if (!store.stampSourcePt) {
-      store.status = tx(
-        '请先按住 Alt + 左键点击画面设取样点',
-        'Please Alt+Click on the photo first to pick a clone source',
-      )
-      return
-    }
+    // 已有取样点：再次单击或拖拽立即从所选位置开始覆盖
     const srcStart: [number, number] =
       store.stampAligned && store.stampOffset
         ? [pt[0] + store.stampOffset[0], pt[1] + store.stampOffset[1]]
@@ -949,15 +1252,16 @@ function onPointerDown(e: PointerEvent): void {
   }
 
   if (store.editMode === 'mask' && store.maskSelected !== null) {
-    const m = store.adjustments.masks[store.maskSelected]
-    const img = screenToImg(lp.x, lp.y)
     const idx = store.maskSelected
-    if (m.kind === 'linear' && store.maskOverlay) {
+    const subIdx = store.maskSubSelected
+    const m = activeMaskShape(idx, subIdx)
+    const img = screenToImg(lp.x, lp.y)
+    if (m && m.kind === 'linear' && store.maskOverlay) {
       const g = linearGeom(m, d)
       // 旋转手柄优先（终点外侧橙色点）
       const rh = lineRotateHandleImg(g, z)
       if (dist(img, rh) < hitTol) {
-        drag = { kind: 'mask-line-rotate', index: idx }
+        drag = { kind: 'mask-line-rotate', index: idx, subIndex: subIdx }
         canvas.value!.setPointerCapture(e.pointerId)
         return
       }
@@ -965,7 +1269,7 @@ function onPointerDown(e: PointerEvent): void {
         [[g.p1, 0], [g.mid, 1], [g.p2, 2]]
       for (const [c, which] of centers) {
         if (dist(img, c) < hitTol) {
-          drag = { kind: 'mask-line', index: idx, which }
+          drag = { kind: 'mask-line', index: idx, subIndex: subIdx, which }
           canvas.value!.setPointerCapture(e.pointerId)
           return
         }
@@ -974,12 +1278,12 @@ function onPointerDown(e: PointerEvent): void {
         Math.abs((img.x - c.x) * g.v.x + (img.y - c.y) * g.v.y) < hitTol
       for (const [c, which] of centers) {
         if (nearLine(c)) {
-          drag = { kind: 'mask-line', index: idx, which }
+          drag = { kind: 'mask-line', index: idx, subIndex: subIdx, which }
           canvas.value!.setPointerCapture(e.pointerId)
           return
         }
       }
-    } else if (m.kind === 'radial' && store.maskOverlay) {
+    } else if (m && m.kind === 'radial' && store.maskOverlay) {
       const g = radialGeom(m, d)
       const dirX = Math.cos(g.angRad), dirY = Math.sin(g.angRad)
       const center = { x: g.cx, y: g.cy }
@@ -987,22 +1291,22 @@ function onPointerDown(e: PointerEvent): void {
       const shortP = { x: g.cx - dirY * g.ry, y: g.cy + dirX * g.ry }
       const rotP = { x: g.cx + dirX * (g.rx + 22 / z), y: g.cy + dirY * (g.rx + 22 / z) }
       if (dist(img, rotP) < hitTol) {
-        drag = { kind: 'mask-radial-rotate', index: idx }
+        drag = { kind: 'mask-radial-rotate', index: idx, subIndex: subIdx }
         canvas.value!.setPointerCapture(e.pointerId); return
       }
       if (dist(img, longP) < hitTol) {
-        drag = { kind: 'mask-radial-scale', index: idx, axis: 'long' }
+        drag = { kind: 'mask-radial-scale', index: idx, subIndex: subIdx, axis: 'long' }
         canvas.value!.setPointerCapture(e.pointerId); return
       }
       if (dist(img, shortP) < hitTol) {
-        drag = { kind: 'mask-radial-scale', index: idx, axis: 'short' }
+        drag = { kind: 'mask-radial-scale', index: idx, subIndex: subIdx, axis: 'short' }
         canvas.value!.setPointerCapture(e.pointerId); return
       }
       if (dist(img, center) < hitTol) {
-        drag = { kind: 'mask-radial-center', index: idx }
+        drag = { kind: 'mask-radial-center', index: idx, subIndex: subIdx }
         canvas.value!.setPointerCapture(e.pointerId); return
       }
-    } else if (m.kind === 'polygon') {
+    } else if (m && m.kind === 'polygon') {
       if (store.polyDrawing) {
         if (img.x >= -20 / z && img.x <= d.w + 20 / z && img.y >= -20 / z && img.y <= d.h + 20 / z) {
           const nx = Math.min(1, Math.max(0, img.x / d.w))
@@ -1026,16 +1330,16 @@ function onPointerDown(e: PointerEvent): void {
         for (let k = 0; k < m.points.length; k++) {
           const vp = { x: m.points[k][0] * d.w, y: m.points[k][1] * d.h }
           if (dist(img, vp) < hitTol) {
-            drag = { kind: 'mask-poly-vertex', index: idx, vertexIndex: k }
+            drag = { kind: 'mask-poly-vertex', index: idx, subIndex: subIdx, vertexIndex: k }
             canvas.value!.setPointerCapture(e.pointerId)
             return
           }
         }
       }
-    } else if (m.kind === 'brush') {
+    } else if (m && m.kind === 'brush') {
       const stroke: [number, number][] = [[img.x / d.w, img.y / d.h]]
       m.strokes.push(stroke)
-      drag = { kind: 'mask-brush', index: idx, strokeIndex: m.strokes.length - 1 }
+      drag = { kind: 'mask-brush', index: idx, subIndex: subIdx, strokeIndex: m.strokes.length - 1 }
       canvas.value!.setPointerCapture(e.pointerId)
       maskGeometryChanged()
       redraw()
@@ -1059,7 +1363,7 @@ function onPointerMove(e: PointerEvent): void {
       return
     }
     if (store.editMode === 'mask' && store.maskSelected !== null) {
-      const m = store.adjustments.masks[store.maskSelected]
+      const m = activeMaskShape()
       if (m?.kind === 'brush' || (m?.kind === 'polygon' && store.polyDrawing)) redraw()
     }
     return
@@ -1081,7 +1385,7 @@ function onPointerMove(e: PointerEvent): void {
       break
     }
     case 'mask-line': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const g = linearGeom(m, d)
       const img = screenToImg(lp.x, lp.y)
@@ -1112,18 +1416,18 @@ function onPointerMove(e: PointerEvent): void {
       break
     }
     case 'mask-line-rotate': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const g = linearGeom(m, d)
       const img = screenToImg(lp.x, lp.y)
       // 绕中线中心旋转到鼠标方向（视觉逆时针为正）；Shift 吸附 15°
       let deg = -Math.atan2(img.y - g.mid.y, img.x - g.mid.x) * 180 / Math.PI
       if (e.shiftKey) deg = Math.round(deg / 15) * 15
-      setLinearMaskAngle(drag.index, (deg + 360) % 360)   // 内部已 notifyChanged
+      setLinearMaskAngle(drag.index, (deg + 360) % 360, drag.subIndex)   // 内部已 notifyChanged
       break
     }
     case 'mask-radial-center': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const img = screenToImg(lp.x, lp.y)
       m.cx = Math.min(1, Math.max(0, img.x / d.w))
@@ -1132,7 +1436,7 @@ function onPointerMove(e: PointerEvent): void {
       break
     }
     case 'mask-radial-scale': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const g = radialGeom(m, d)
       const img = screenToImg(lp.x, lp.y)
@@ -1152,7 +1456,7 @@ function onPointerMove(e: PointerEvent): void {
       break
     }
     case 'mask-radial-rotate': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const g = radialGeom(m, d)
       const img = screenToImg(lp.x, lp.y)
@@ -1161,7 +1465,7 @@ function onPointerMove(e: PointerEvent): void {
       break
     }
     case 'mask-brush': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const stroke = m.strokes[drag.strokeIndex]
       const last = stroke[stroke.length - 1]
@@ -1173,7 +1477,7 @@ function onPointerMove(e: PointerEvent): void {
       break
     }
     case 'mask-poly-vertex': {
-      const m = store.adjustments.masks[drag.index]
+      const m = activeMaskShape(drag.index, drag.subIndex)
       if (!m || !d) break
       const img = screenToImg(lp.x, lp.y)
       m.points[drag.vertexIndex] = [
@@ -1248,7 +1552,7 @@ function onPointerUp(e: PointerEvent): void {
 
 function onDblClick(): void {
   if (store.editMode === 'mask' && store.polyDrawing) {
-    const m = store.maskSelected !== null ? store.adjustments.masks[store.maskSelected] : null
+    const m = activeMaskShape()
     if (m?.kind === 'polygon' && m.points.length >= 3) {
       confirmPolygonMask()
       redraw()
@@ -1302,17 +1606,29 @@ watch(() => store.viewEdge, () => {
 })
 
 watch(() => store.frameVersion, () => redraw())
-watch(() => [themeId.value, store.stampSize, store.stampFeather, store.stampSourcePt, store.stampPickingSource, store.dofFocusPt, store.dofPicking, store.aiStudioOpen], () => redraw())
-watch(() => [store.editMode, store.maskSelected, store.maskOverlay,
+watch(() => store.zoomCommand.seq, () => {
+  const cmd = store.zoomCommand
+  if (cmd.action === 'fit') zoomFit()
+  else if (cmd.action === 'one') zoomOneToOne()
+  else if (cmd.action === 'in') zoomStep(1.25)
+  else if (cmd.action === 'out') zoomStep(0.8)
+  else if (cmd.action === 'pct') zoomToScale((cmd.value || 100) / 100)
+})
+watch(() => [themeId.value, store.enhancedGlass, props.sidebarOverlayWidth, store.stampSize, store.stampFeather, store.stampSourcePt, store.stampPickingSource, store.dofFocusPt, store.dofPicking, store.aiStudioOpen, store.aiChatOpen, store.aiWindowTab], () => redraw())
+watch(() => [store.editMode, store.maskSelected, store.maskSubSelected, store.maskOverlay,
             store.maskAdjusting, store.activeTab, store.polyDrawing,
             store.maskHover, store.maskReveal, store.cropRect, store.comparing],
       () => redraw(), { deep: true })
-watch(() => store.maskSelected !== null ? store.adjustments.masks[store.maskSelected]?.points?.length : 0,
-      () => redraw())
+watch(() => {
+  const s = activeMaskShape()
+  return s?.kind === 'polygon' ? s.points.length : 0
+}, () => redraw())
+watch(() => store.maskSelected !== null ? store.adjustments.masks[store.maskSelected]?.ops : null,
+      () => redraw(), { deep: true })
 
 const activePolyPoints = computed(() => {
-  if (store.editMode !== 'mask' || !store.polyDrawing || store.maskSelected === null) return 0
-  const m = store.adjustments.masks[store.maskSelected]
+  if (store.editMode !== 'mask' || !store.polyDrawing) return 0
+  const m = activeMaskShape()
   return m?.kind === 'polygon' ? m.points.length : 0
 })
 
@@ -1339,7 +1655,8 @@ const cursorClass = computed(() => {
 
     <div v-if="themeId === 'dark'" class="vignette" />
 
-    <div v-if="store.loaded && store.editMode === 'mask' && store.polyDrawing" class="poly-bar">
+    <div v-if="store.loaded && store.editMode === 'mask' && store.polyDrawing" class="poly-bar"
+         :style="{ left: `calc(50% - ${(sidebarOverlayWidth || 0) / 2}px)` }">
       <span class="poly-count">{{ t('mask.polyStatus', { n: activePolyPoints }) }}</span>
       <button class="mini" :disabled="activePolyPoints === 0" @click="undoPolygonPoint()">{{ t('mask.polyUndo') }}</button>
       <button class="mini" :disabled="activePolyPoints === 0" @click="clearPolygonPoints()">{{ t('mask.polyClear') }}</button>
@@ -1347,13 +1664,13 @@ const cursorClass = computed(() => {
       <button class="mini" @click="cancelPolygonDrawing()">{{ t('mask.polyCancel') }}</button>
     </div>
 
-    <div v-if="store.loaded" class="zoom-bar">
+    <div v-if="store.loaded" class="zoom-bar" :style="{ right: `${(sidebarOverlayWidth || 0) + 16}px` }">
       <button class="mini" :title="`${t('app.zoomFit')} (0)`" @click="zoomFit">{{ t('app.zoomFit') }}</button>
       <button class="mini" title="1:1 (1)" @click="zoomOneToOne">100%</button>
       <span class="zoom-val num">{{ zoomPct }}%</span>
     </div>
 
-    <div v-if="!store.loaded" class="viewport-hint">
+    <div v-if="!store.loaded" class="viewport-hint" :style="{ paddingRight: `${sidebarOverlayWidth || 0}px` }">
       <div class="hint-mark">
         <Icon name="image" :size="30" :stroke="1.1" />
       </div>

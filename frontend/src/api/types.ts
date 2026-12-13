@@ -41,7 +41,10 @@ export interface MaskAdjustments {
 
 export type AiMaskTarget = 'subject' | 'person' | 'background' | 'sky' | 'depth_near' | 'depth_far'
 
-export interface MaskState {
+export type MaskOpMode = 'add' | 'subtract'
+
+/** 单个蒙版形状几何（主蒙版与增减子区域共用）。 */
+export interface MaskShape {
   kind: MaskKind
   name: string
   enabled: boolean
@@ -60,6 +63,15 @@ export interface MaskState {
   mask_png: string         // 本地像素级掩码：单通道 PNG base64（256 级软边界）
   mask_w: number
   mask_h: number
+}
+
+/** 复合蒙版的增减子区域（op='add' 添加区域 | op='subtract' 减去区域）。 */
+export interface MaskOpItem extends MaskShape {
+  op: MaskOpMode
+}
+
+export interface MaskState extends MaskShape {
+  ops?: MaskOpItem[]
   adj: MaskAdjustments
 }
 
@@ -110,8 +122,32 @@ export function defaultMask(kind: MaskKind, name: string): MaskState {
     size: 12, strokes: [], points: [],
     ai_target: '', grid: [], grid_w: 0, grid_h: 0,
     mask_png: '', mask_w: 0, mask_h: 0,
+    ops: [],
     adj: defaultMaskAdjustments(),
   }
+}
+
+export function defaultMaskOp(op: MaskOpMode, kind: MaskKind, name: string): MaskOpItem {
+  return {
+    op, kind, name, enabled: true, invert: false, feather: 30,
+    x1: 0.35, y1: 0.5, x2: 0.75, y2: 0.5,
+    cx: 0.55, cy: 0.5, radius: 0.24, aspect: 1.0, angle: 0,
+    size: 12, strokes: [], points: [],
+    ai_target: '', grid: [], grid_w: 0, grid_h: 0,
+    mask_png: '', mask_w: 0, mask_h: 0,
+  }
+}
+
+export function aiMaskOpPixels(
+  op: MaskOpMode, name: string, target: AiMaskTarget, png: string, w: number, h: number,
+): MaskOpItem {
+  const item = defaultMaskOp(op, 'ai', name)
+  item.feather = 0
+  item.ai_target = target
+  item.mask_png = png
+  item.mask_w = w
+  item.mask_h = h
+  return item
 }
 
 /** AI 识别蒙版（VLM 返回 0/1 网格，归一化覆盖整幅图像）。 */

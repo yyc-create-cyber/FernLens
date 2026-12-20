@@ -28,28 +28,32 @@ import secrets
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import traceback
+import uuid
 from typing import Callable
 
 import cv2
 import numpy as np
 from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException, Query,
                      UploadFile, WebSocket, WebSocketDisconnect)
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from core import (Adjustments, CancelledError, GRADING_RANGES, HIST_BINS,
                   MaskAdjustments, MaskOpItem, MaskState, PickerState, WheelState,
                   apply_depth_of_field, copy_patch, crop_rotate,
                   depth_focus_preview, downscale_max_edge, hue_degrees,
-                  linear_histograms, norm_rect_px, process_linear,
-                  remap_mask_geometry, remap_masks_rot90, rgb8_to_linear_mt,
-                  rotate90, sample_patch, stamp_brush)
+                  is_pure_black_or_white, linear_histograms, norm_rect_px,
+                  process_linear, remap_mask_geometry, remap_masks_rot90,
+                  rgb8_to_linear_mt, rotate90, sample_patch, stamp_brush)
 import ai_providers
-import core
 import auto
+import core
+import gpu
 import segment
+import video_ops
 
 try:
     import rawpy
@@ -78,7 +82,8 @@ _FRAME_JPEG_QUALITY = 90
 # ======================================================================
 _TONE_FIELDS = ("temperature", "tint", "exposure", "contrast", "highlights",
                 "shadows", "whites", "blacks", "saturation", "vibrance",
-                "blackwhite", "clarity", "denoise", "sharpen", "dehaze", "blend")
+                "blackwhite", "clarity", "denoise", "denoise_color", "grain",
+                "sharpen", "dehaze", "blend")
 
 
 def _f(v, default=0.0) -> float:
@@ -127,7 +132,7 @@ def _mask_adjustments_from_dict(raw) -> MaskAdjustments:
     adj = MaskAdjustments()
     for name in ("exposure", "contrast", "highlights", "shadows", "whites", "blacks",
                  "temperature", "tint", "saturation", "vibrance",
-                 "clarity", "denoise", "sharpen", "dehaze"):
+                 "clarity", "denoise", "denoise_color", "grain", "sharpen", "dehaze"):
         if name in raw:
             setattr(adj, name, _f(raw[name]))
     if "curves" in raw:
@@ -584,8 +589,10 @@ class Document:
     def image_at(self, x: int, y: int, patch: int = 5) -> dict:
         src = self.active_full
         color = sample_patch(src, int(x), int(y), patch)
+        reason = is_pure_black_or_white(color)
         return {"r": float(color[0]), "g": float(color[1]), "b": float(color[2]),
-                "hue": float(hue_degrees(tuple(float(c) for c in color)))}
+                "hue": float(hue_degrees(tuple(float(c) for c in color))),
+                "valid": reason == "", "invalid_reason": reason}
 
 
 class Library:
@@ -637,7 +644,7 @@ class Library:
 # 3. 渲染任务循环（后台单线程 + 分级线性光缓存）
 # ======================================================================
 class RenderLoop(threading.Thread):
-    """on_frame(arr, rid, is_full) 中的 rid 是任务提交时指定的 client_rid
+    """on_frame(arr, rid, is_full, tab_id) 中的 rid 是任务提交时指定的 client_rid
     （未指定则为内部自增 id）；客户端据此丢弃过期帧。"""
 
     def __init__(self, on_frame: Callable, on_busy: Callable, on_error: Callable):
@@ -646,14 +653,12 @@ class RenderLoop(threading.Thread):
         self.on_busy = on_busy
         self.on_error = on_error
         self._cond = threading.Condition()
-        self._job = None                 # 普通任务槽 (rid, kind, params, client_rid)，最新覆盖
-        self._urgent = None              # 紧急任务槽（保存），不被普通任务覆盖
-        self._sources: dict = {}         # kind -> uint8 RGB（私有副本）
-        self._src_gen: dict = {}         # kind -> 数据版本号
-        # (kind, edge) -> (gen, 线性光数组)：同一张图会按客户端需要的长边分级缓存
-        # （拖动用低分辨率、停手用显示分辨率、保存用原图），避免每次都重做降采样与转换
-        self._lin_cache: dict = {}
-        self._lin_order: list = []       # 缓存键的插入顺序（超限时淘汰最旧）
+        self._job = None
+        self._urgent = None
+        self._sources: dict = {}         # (tab_id, kind) -> uint8 RGB
+        self._src_gen: dict = {}         # (tab_id, kind) -> 数据版本号
+        self._lin_cache: dict = {}       # (tab_id, kind, edge) -> (gen, 线性光数组)
+        self._lin_order: list = []
         self._stopped = False
         self._req_counter = 0
         if not SYNC_MODE:
@@ -667,46 +672,54 @@ class RenderLoop(threading.Thread):
             self._urgent = None
             self._cond.notify_all()
 
-    def set_source(self, kind: str, rgb8: np.ndarray | None):
-        """设置数据源（拷贝一份，调用方之后原地修改不会撕裂渲染）；None 清除。"""
+    def set_source(self, kind: str, rgb8: np.ndarray | None, tab_id: str = "default"):
+        """设置数据源（按标签页隔离）；None 清除。"""
+        sk = (tab_id, kind)
         with self._cond:
             if rgb8 is None:
-                self._sources.pop(kind, None)
-                self._src_gen.pop(kind, None)
-                self._drop_lin(kind)
+                self._sources.pop(sk, None)
+                self._src_gen.pop(sk, None)
+                self._drop_lin(sk)
                 return
             rgb8 = np.array(rgb8, copy=True)
-            gen = self._src_gen.get(kind, 0) + 1
-            self._sources[kind] = rgb8
-            self._src_gen[kind] = gen
-            self._drop_lin(kind)
+            gen = self._src_gen.get(sk, 0) + 1
+            self._sources[sk] = rgb8
+            self._src_gen[sk] = gen
+            self._drop_lin(sk)
+
+    def clear_tab(self, tab_id: str):
+        with self._cond:
+            for k in [k for k in self._sources if k[0] == tab_id]:
+                self._sources.pop(k, None)
+                self._src_gen.pop(k, None)
+            for k in [k for k in self._lin_cache if k[0] == tab_id]:
+                self._lin_cache.pop(k, None)
+            self._lin_order = [k for k in self._lin_order if k in self._lin_cache]
 
     # ------------------------------------------------------------ 分级缓存
-    def _drop_lin(self, kind: str | None = None, keep: int = 3):
-        """清掉缓存：kind 为 None 时按 LRU 只保留最近 keep 级，避免大图吃满内存。"""
-        if kind is None:
+    def _drop_lin(self, src_key: tuple | None = None, keep: int = 4):
+        if src_key is None:
             keys = [k for k in self._lin_order if k in self._lin_cache]
             for k in keys[:-keep] if keep > 0 else keys:
                 self._lin_cache.pop(k, None)
             self._lin_order = [k for k in self._lin_order if k in self._lin_cache]
             return
-        for k in [k for k in self._lin_cache if k[0] == kind]:
+        for k in [k for k in self._lin_cache if (k[0], k[1]) == src_key]:
             self._lin_cache.pop(k, None)
         self._lin_order = [k for k in self._lin_order if k in self._lin_cache]
 
     def submit(self, params: Adjustments, kind: str, urgent: bool = False,
-               client_rid: int | None = None, edge: int = 0) -> int:
-        """提交一次处理请求，返回内部请求 id。
-
-        urgent 任务（保存）放入独立槽位：即使随后有普通任务提交也保证执行。
-        edge > 0 时按该长边降采样渲染（屏幕只需要这么多像素，省时省内存）。
-        """
+               client_rid: int | None = None, edge: int = 0,
+               tab_id: str = "default",
+               lut: video_ops.Lut3D | None = None,
+               lut_strength: float = 0.0) -> int:
         with self._cond:
             self._req_counter += 1
             rid = self._req_counter
-            job = (rid, kind, params.copy(),
+            job = (rid, tab_id, kind, params.copy(),
                    self._req_counter if client_rid is None else int(client_rid),
-                   max(0, int(edge or 0)))
+                   max(0, int(edge or 0)),
+                   lut, float(lut_strength or 0.0))
             if not SYNC_MODE:
                 if urgent:
                     self._urgent = job
@@ -724,7 +737,7 @@ class RenderLoop(threading.Thread):
                 while self._urgent is None and self._job is None and not self._stopped:
                     self._cond.wait(0.2)
                 if self._stopped:
-                    return                 # 已请求停止：丢弃排队任务直接退出
+                    return
                 if self._urgent is not None:
                     job, self._urgent = self._urgent, None
                 else:
@@ -732,17 +745,17 @@ class RenderLoop(threading.Thread):
             self._execute(job)
 
     def _execute(self, job):
-        rid, kind, params, client_rid, edge = job
+        rid, tab_id, kind, params, client_rid, edge, lut, lut_strength = job
+        sk = (tab_id, kind)
         with self._cond:
-            src = self._sources.get(kind)
-            gen = self._src_gen.get(kind, -1)
+            src = self._sources.get(sk)
+            gen = self._src_gen.get(sk, -1)
         if src is None:
             return
-        # edge 比原图还大就没必要放大：当 0 处理
         long_edge = max(src.shape[0], src.shape[1])
         if edge >= long_edge:
             edge = 0
-        key = (kind, edge)
+        key = (tab_id, kind, edge)
         self.on_busy(True)
         try:
             with self._cond:
@@ -752,13 +765,15 @@ class RenderLoop(threading.Thread):
             else:
                 small = downscale_max_edge(src, edge) if edge else src
                 lin = rgb8_to_linear_mt(small)
-                with self._cond:           # 期间数据源被更换则丢弃本次缓存
-                    if self._src_gen.get(kind, -1) == gen:
+                with self._cond:
+                    if self._src_gen.get(sk, -1) == gen:
                         self._lin_cache[key] = (gen, lin)
                         self._lin_order = [k for k in self._lin_order if k != key] + [key]
-                        self._drop_lin(None, keep=3)
+                        self._drop_lin(None, keep=4)
             out = process_linear(params, lin, should_cancel=lambda: self._stopped)
-        except CancelledError:             # 停止请求：静默丢弃半成品
+            if lut is not None and lut_strength > 0.0:
+                out = video_ops.apply_lut3d_rgb8(out, lut, lut_strength)
+        except CancelledError:
             self.on_busy(False)
             return
         except Exception:
@@ -770,12 +785,66 @@ class RenderLoop(threading.Thread):
                 pass
             return
         self.on_busy(False)
-        self.on_frame(out, client_rid, kind == FULL)
+        self.on_frame(out, client_rid, kind == FULL, tab_id)
 
 
 # ======================================================================
-# 4. FastAPI 应用
+# 4. 多标签页工作区 & FastAPI 应用
 # ======================================================================
+class Workspace:
+    """单个标签页的完整隔离状态（图片库 / 视频库 / 当前文档 / LUT / 媒体类型）。"""
+
+    def __init__(self, tab_id: str, lib: Library | None = None, document: Document | None = None):
+        self.tab_id = tab_id
+        self.library = lib if lib is not None else Library()
+        self.doc = document if document is not None else Document()
+        self.videos = video_ops.VideoLibrary()
+        self.lut: video_ops.Lut3D | None = None
+        self.lut_strength: float = 100.0
+        self.lut_enabled: bool = True
+        self.last_frames: dict = {}
+
+    @property
+    def media_type(self) -> str:
+        if self.videos.entries:
+            return "video"
+        if self.library.entries or self.doc.source is not None:
+            return "photo"
+        return "none"
+
+    def current_image_id(self) -> int | None:
+        for e in self.library.entries:
+            if e["doc"] is self.doc:
+                return e["id"]
+        return None
+
+    def lut_info(self) -> dict | None:
+        if self.lut is None:
+            return None
+        return {
+            "name": self.lut.name,
+            "size": int(self.lut.size),
+            "enabled": bool(self.lut_enabled),
+            "strength": round(float(self.lut_strength), 1),
+        }
+
+    def active_lut(self) -> tuple[video_ops.Lut3D | None, float]:
+        if self.lut is None or not self.lut_enabled or self.lut_strength <= 0.0:
+            return None, 0.0
+        return self.lut, float(np.clip(self.lut_strength / 100.0, 0.0, 1.0))
+
+    def cleanup(self) -> None:
+        self.videos.clear()
+        self.library.clear()
+        self.doc = Document()
+        self.lut = None
+        self.last_frames.clear()
+
+
+_VIDEO_TMP_ROOT = os.path.join(tempfile.gettempdir(), "fernlens_videos")
+os.makedirs(_VIDEO_TMP_ROOT, exist_ok=True)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     global _asyncio_loop, loop
@@ -793,40 +862,65 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="FernLens Server", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 _state_lock = threading.Lock()
-library = Library()                     # 多图图库；打开一律入列并选中
-doc = Document()                        # 当前文档（图库条目之一；空库时为空文档）
+library = Library()                     # 默认标签页图库（兼容旧测试直接访问）
+doc = Document()                        # 默认标签页当前文档
+_workspaces: dict[str, Workspace] = {"default": Workspace("default", library, doc)}
+_export_jobs: dict[str, dict] = {}      # job_id -> {status, progress, ...}
 loop: RenderLoop | None = None
 _token = ""
 _clients: set = set()
 _asyncio_loop: asyncio.AbstractEventLoop | None = None
 _pending_saves: dict = {}      # save_id -> path
 _save_ids = itertools.count(1)
-_last_frames: dict = {}        # kind -> uint8 RGB（直方图数据来源）
+_last_frames: dict = {}        # 默认标签页直方图帧缓存
 
 
-def _current_id() -> int | None:
-    for e in library.entries:
-        if e["doc"] is doc:
-            return e["id"]
-    return None
+def _get_ws(tab_id: str = "default") -> Workspace:
+    tid = (tab_id or "default").strip() or "default"
+    ws = _workspaces.get(tid)
+    if ws is None:
+        ws = Workspace(tid)
+        _workspaces[tid] = ws
+    elif tid == "default":
+        # 兼容 tests_server.py 直接重置 server.doc / server.library
+        ws.library = library
+        ws.doc = doc
+    return ws
 
 
-def _add_and_select(d: Document) -> int:
-    """新图入列并设为当前（打开路径）。"""
+def _set_ws_doc(ws: Workspace, d: Document) -> None:
     global doc
-    with _state_lock:
-        eid = library.add(d)
+    ws.doc = d
+    if ws.tab_id == "default":
         doc = d
-    _sync_sources()
+
+
+def _current_id(ws: Workspace | None = None) -> int | None:
+    target = ws if ws is not None else _get_ws("default")
+    return target.current_image_id()
+
+
+def _add_and_select(d: Document, tab_id: str = "default") -> int:
+    """新图入列并设为当前（打开路径）。"""
+    ws = _get_ws(tab_id)
+    with _state_lock:
+        eid = ws.library.add(d)
+        _set_ws_doc(ws, d)
+    _sync_sources(tab_id)
     return eid
 
 
-# ------------------------------------------------------------ 鉴权
+# ------------------------------------------------------------ 鉴权与标签页标识
 async def _auth(token: str = Query(default=""),
                 x_fernlens_token: str = Header(default="")):
     if _token and not secrets.compare_digest(token or "", _token) \
             and not secrets.compare_digest(x_fernlens_token or "", _token):
         raise HTTPException(status_code=401, detail="bad token")
+
+
+async def _tab_id(x_tab_id: str = Header(default=""),
+                  tab_id: str = Query(default="")) -> str:
+    return (x_tab_id or tab_id or "default").strip() or "default"
 
 
 # ------------------------------------------------------------ WebSocket 广播
@@ -854,8 +948,11 @@ def _broadcast_json(obj: dict):
         _schedule(_send_to_clients(text=json.dumps(obj)))
 
 
-def _broadcast_frame(arr: np.ndarray, rid: int, is_full: bool):
-    _last_frames[FULL if is_full else PREVIEW] = arr
+def _broadcast_frame(arr: np.ndarray, rid: int, is_full: bool, tab_id: str = "default"):
+    ws = _get_ws(tab_id)
+    ws.last_frames[FULL if is_full else PREVIEW] = arr
+    if tab_id == "default":
+        _last_frames[FULL if is_full else PREVIEW] = arr
     if not _clients:
         return
     bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
@@ -866,14 +963,16 @@ def _broadcast_frame(arr: np.ndarray, rid: int, is_full: bool):
     _schedule(_send_to_clients(data=payload))
 
 
-def _sync_sources():
-    """把文档当前像素状态同步给渲染循环（两个数据源都换）。"""
-    loop.set_source(PREVIEW, doc.active_preview)
-    loop.set_source(FULL, doc.active_full)
+def _sync_sources(tab_id: str = "default"):
+    """把指定标签页的文档当前像素状态同步给渲染循环。"""
+    ws = _get_ws(tab_id)
+    if loop is not None:
+        loop.set_source(PREVIEW, ws.doc.active_preview, tab_id=tab_id)
+        loop.set_source(FULL, ws.doc.active_full, tab_id=tab_id)
 
 
-def _on_frame(arr, rid, is_full):
-    _broadcast_frame(arr, rid, is_full)
+def _on_frame(arr, rid, is_full, tab_id="default"):
+    _broadcast_frame(arr, rid, is_full, tab_id)
     with _state_lock:
         save_path = _pending_saves.pop(rid, None)
     if save_path is not None and is_full:
@@ -917,19 +1016,25 @@ def _write_image(arr: np.ndarray, path: str) -> tuple:
         return False, f"写入失败：{path}\n{exc}"
 
 
-def _require_doc() -> None:
-    if doc.source is None:
+def _require_doc(ws: Workspace | None = None) -> Document:
+    target = ws if ws is not None else _get_ws("default")
+    if target.doc.source is None:
         raise HTTPException(status_code=400, detail="未打开图像")
+    return target.doc
 
 
-def _doc_open_response(eid: int) -> dict:
-    h, w = doc.source.shape[:2]
-    return {"id": eid, "name": doc.name, "width": int(w), "height": int(h),
-            "serial": doc.serial, "library": len(library.entries)}
+def _doc_open_response(eid: int, ws: Workspace | None = None) -> dict:
+    target = ws if ws is not None else _get_ws("default")
+    h, w = target.doc.source.shape[:2]
+    return {"id": eid, "name": target.doc.name, "width": int(w), "height": int(h),
+            "serial": target.doc.serial, "library": len(target.library.entries),
+            "media_type": target.media_type}
 
 
-def _require_library_entry(image_id: int, status_code: int = 404) -> dict:
-    e = library.get(image_id)
+def _require_library_entry(image_id: int, status_code: int = 404,
+                           ws: Workspace | None = None) -> dict:
+    target = ws if ws is not None else _get_ws("default")
+    e = target.library.get(image_id)
     if e is None or e["doc"].source is None:
         raise HTTPException(status_code=status_code, detail="图像不在图库中")
     return e
@@ -1048,14 +1153,20 @@ class AiMaskReq(BaseModel):
 
 # ------------------------------------------------------------ 路由
 @app.get("/api/meta")
-def api_meta(_=Depends(_auth)):
-    src = doc.source
+def api_meta(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    src = ws.doc.source
     return {"app": "FernLens", "version": "1.0.0-web",
-            "rawpy": rawpy is not None, "gpu": _HAS_PYOPENCL,
+            "rawpy": rawpy is not None,
+            "gpu": gpu.available(),
+            "gpu_device": gpu.device_name(),
+            "ffmpeg": video_ops.has_ffmpeg(),
+            "media_type": ws.media_type,
+            "lut": ws.lut_info(),
             "width": int(src.shape[1]) if src is not None else 0,
             "height": int(src.shape[0]) if src is not None else 0,
             "hist_bins": HIST_BINS, "preview_max_edge": 1200,
-            "dof": doc.dof_params}
+            "dof": ws.doc.dof_params}
 
 
 @app.get("/api/defaults")
@@ -1064,18 +1175,26 @@ def api_defaults(_=Depends(_auth)):
 
 
 @app.post("/api/open")
-def api_open(req: OpenReq, _=Depends(_auth)):
+def api_open(req: OpenReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.media_type == "video":
+        raise HTTPException(status_code=400, detail="当前标签页已导入视频，不能再导入照片。请新建标签页后导入。")
     d = Document()
     try:
         d.open(req.path)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return _doc_open_response(_add_and_select(d))
+    eid = _add_and_select(d, tab_id=tab_id)
+    return _doc_open_response(eid, ws)
 
 
 @app.post("/api/open-upload")
-async def api_open_upload(file: UploadFile = File(...), _=Depends(_auth)):
+async def api_open_upload(file: UploadFile = File(...), _=Depends(_auth),
+                          tab_id: str = Depends(_tab_id)):
     """浏览器模式：上传文件打开（文件名扩展名用于识别 RAW）。入列并选中。"""
+    ws = _get_ws(tab_id)
+    if ws.media_type == "video":
+        raise HTTPException(status_code=400, detail="当前标签页已导入视频，不能再导入照片。请新建标签页后导入。")
     data = await file.read()
     filename = file.filename or ""
     ext = os.path.splitext(filename)[1]
@@ -1085,27 +1204,29 @@ async def api_open_upload(file: UploadFile = File(...), _=Depends(_auth)):
             d.open_bytes(data, ext, name=os.path.splitext(os.path.basename(filename))[0])
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return _doc_open_response(_add_and_select(d))
+    eid = _add_and_select(d, tab_id=tab_id)
+    return _doc_open_response(eid, ws)
 
 
 @app.post("/api/render")
-def api_render(req: RenderReq, _=Depends(_auth)):
-    """浏览器模式：同步渲染整幅并返回图像字节（下载保存用）。
-
-    Electron 走 /api/save（urgent 槽位 + 服务端直写）；本端点仅在用户点击下载时调用，
-    单用户场景下阻塞一次全图渲染可接受。
-    """
-    _require_doc()
+def api_render(req: RenderReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    cur_doc = _require_doc(ws)
     fmt = str(req.format or "png").lower()
     ext = {"jpg": ".jpg", "jpeg": ".jpg", "png": ".png",
            "webp": ".webp", "tif": ".tif", "tiff": ".tif"}.get(fmt)
     if ext is None:
         raise HTTPException(status_code=400, detail=f"不支持的格式：{fmt}")
     with _state_lock:
-        src = np.array(doc.active_full, copy=True)     # 快照，渲染期间允许换图
+        src = np.array(cur_doc.active_full, copy=True)
     try:
         params = adjustments_from_dict(req.adjustments)
+        if ws.media_type == "video":
+            params.masks = []
         out = process_linear(params, rgb8_to_linear_mt(src))
+        lut, lut_str = ws.active_lut()
+        if lut is not None and lut_str > 0.0:
+            out = video_ops.apply_lut3d_rgb8(out, lut, lut_str)
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"渲染失败：{exc}")
@@ -1118,95 +1239,107 @@ def api_render(req: RenderReq, _=Depends(_auth)):
 
 
 @app.post("/api/save")
-def api_save(req: SaveReq, _=Depends(_auth)):
-    _require_doc()
+def api_save(req: SaveReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    _require_doc(ws)
     path = req.path
     if not os.path.splitext(path)[1]:
         path += ".jpg"
     params = adjustments_from_dict(req.adjustments)
+    if ws.media_type == "video":
+        params.masks = []
+    lut, lut_str = ws.active_lut()
     save_id = next(_save_ids)
-    with _state_lock:                  # 先登记再提交：同步模式下回调立即触发
+    with _state_lock:
         _pending_saves[save_id] = path
-    loop.submit(params, FULL, urgent=True, client_rid=save_id)
+    loop.submit(params, FULL, urgent=True, client_rid=save_id, tab_id=tab_id,
+                lut=lut, lut_strength=lut_str)
     with _state_lock:
         saved = save_id not in _pending_saves
     return {"rid": save_id, "saved": saved, "path": path}
 
 
 @app.post("/api/stamp")
-def api_stamp(req: StampReq, _=Depends(_auth)):
+def api_stamp(req: StampReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     try:
         with _state_lock:
-            serial = doc.apply_stamp(req.src_rect, req.dst_rect, req.feather)
+            serial = ws.doc.apply_stamp(req.src_rect, req.dst_rect, req.feather)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    _sync_sources()
+    _sync_sources(tab_id)
     return {"serial": serial}
 
 
 @app.post("/api/stamp/brush")
-def api_stamp_brush(req: StampBrushReq, _=Depends(_auth)):
+def api_stamp_brush(req: StampBrushReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     try:
         with _state_lock:
-            serial = doc.apply_stamp_brush(
+            serial = ws.doc.apply_stamp_brush(
                 req.src_start, req.points, req.radius, req.feather, req.opacity)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    _sync_sources()
+    _sync_sources(tab_id)
     return {"serial": serial}
 
 
 @app.post("/api/stamp/undo")
-def api_stamp_undo(_=Depends(_auth)):
+def api_stamp_undo(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     with _state_lock:
-        serial = doc.undo_stamp()
-    _sync_sources()
+        serial = ws.doc.undo_stamp()
+    _sync_sources(tab_id)
     return {"serial": serial}
 
 
 @app.post("/api/stamp/clear")
-def api_stamp_clear(_=Depends(_auth)):
+def api_stamp_clear(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     with _state_lock:
-        serial = doc.clear_stamps()
-    _sync_sources()
+        serial = ws.doc.clear_stamps()
+    _sync_sources(tab_id)
     return {"serial": serial}
 
 
 @app.post("/api/geometry/crop")
-def api_crop(req: CropReq, _=Depends(_auth)):
+def api_crop(req: CropReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     try:
         with _state_lock:
             masks = masks_from_dict(req.masks)
-            masks, baked = doc.crop(req.rect, req.angle, masks)
-            h, w = doc.source.shape[:2]
+            masks, baked = ws.doc.crop(req.rect, req.angle, masks)
+            h, w = ws.doc.source.shape[:2]
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(status_code=400, detail=f"裁剪失败：{exc}")
-    _sync_sources()
+    _sync_sources(tab_id)
     return {"masks": masks_to_dict(masks), "baked": baked,
             "width": int(w), "height": int(h)}
 
 
 @app.post("/api/geometry/rotate")
-def api_rotate(req: RotateReq, _=Depends(_auth)):
+def api_rotate(req: RotateReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     try:
         with _state_lock:
             masks = masks_from_dict(req.masks)
-            masks = doc.rotate(req.clockwise, masks)
-            h, w = doc.source.shape[:2]
+            masks = ws.doc.rotate(req.clockwise, masks)
+            h, w = ws.doc.source.shape[:2]
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    _sync_sources()
+    _sync_sources(tab_id)
     return {"masks": masks_to_dict(masks), "width": int(w), "height": int(h)}
 
 
 @app.post("/api/pick")
-def api_pick(req: PickReq, _=Depends(_auth)):
-    _require_doc()
+def api_pick(req: PickReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    cur_doc = _require_doc(ws)
     with _state_lock:
-        return doc.image_at(req.x, req.y, req.patch)
+        return cur_doc.image_at(req.x, req.y, req.patch)
 
 
 # ------------------------------------------------------------ 多图图库
@@ -1215,64 +1348,66 @@ class SelectReq(BaseModel):
 
 
 @app.get("/api/library")
-def api_library(_=Depends(_auth)):
-    return {"images": library.listing(_current_id())}
+def api_library(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    return {"images": ws.library.listing(ws.current_image_id()),
+            "media_type": ws.media_type}
 
 
 @app.post("/api/library/select")
-def api_library_select(req: SelectReq, _=Depends(_auth)):
-    global doc
-    e = _require_library_entry(req.id, status_code=400)
+def api_library_select(req: SelectReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    e = _require_library_entry(req.id, status_code=400, ws=ws)
     with _state_lock:
-        doc = e["doc"]
-    _sync_sources()
-    h, w = doc.source.shape[:2]
-    return {"id": req.id, "name": doc.name, "width": int(w), "height": int(h),
-            "serial": doc.serial, "dof": doc.dof_params}
+        _set_ws_doc(ws, e["doc"])
+    _sync_sources(tab_id)
+    h, w = ws.doc.source.shape[:2]
+    return {"id": req.id, "name": ws.doc.name, "width": int(w), "height": int(h),
+            "serial": ws.doc.serial, "dof": ws.doc.dof_params}
 
 
 @app.post("/api/library/remove")
-def api_library_remove(req: SelectReq, _=Depends(_auth)):
-    """删除一张图；删除当前图时自动切到相邻一张（库空则回到空文档）。"""
-    global doc
+def api_library_remove(req: SelectReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     with _state_lock:
-        e = library.get(req.id)
+        e = ws.library.get(req.id)
         if e is None:
             raise HTTPException(status_code=400, detail="图像不在图库中")
-        was_current = e["doc"] is doc
-        nid = library.remove(req.id)
+        was_current = e["doc"] is ws.doc
+        nid = ws.library.remove(req.id)
         if was_current:
-            doc = Document() if nid is None else library.get(nid)["doc"]
+            _set_ws_doc(ws, Document() if nid is None else ws.library.get(nid)["doc"])
     if was_current:
-        _sync_sources()
-    return {"images": library.listing(_current_id())}
+        _sync_sources(tab_id)
+    return {"images": ws.library.listing(ws.current_image_id()),
+            "media_type": ws.media_type}
 
 
 @app.get("/api/library/{image_id}/thumb")
-def api_library_thumb(image_id: int, _=Depends(_auth)):
-    """胶片条缩略图（最长边 240 JPEG）。前端以 ?v=serial 作为缓存失效。"""
-    e = _require_library_entry(image_id)
+def api_library_thumb(image_id: int, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    e = _require_library_entry(image_id, ws=ws)
     return _jpeg_response(downscale_max_edge(e["doc"].active_full, 240), 82, "缩略图编码失败")
 
 
 @app.get("/api/library/{image_id}/original")
-def api_library_original(image_id: int, _=Depends(_auth)):
-    """当前源图 JPEG（对比原图用——路径打开/Electron 模式前端拿不到 File）。"""
-    e = _require_library_entry(image_id)
+def api_library_original(image_id: int, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    e = _require_library_entry(image_id, ws=ws)
     return _jpeg_response(e["doc"].source, 90, "原图编码失败")
 
 
 @app.post("/api/auto")
-def api_auto(req: dict, _=Depends(_auth)):
+def api_auto(req: dict, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
     mode = str(req.get("mode") or "rule")
-    _require_doc()
+    ws = _get_ws(tab_id)
+    cur_doc = _require_doc(ws)
     if mode == "rule":
-        d = auto.suggest_rule(doc.source)
+        d = auto.suggest_rule(cur_doc.source)
         return {"adjustments": d or {}, "note": "", "model": "rule"}
     config = _ai_config_from(req.get("config"))
     saved_cfg = ai_providers.load_config()
     intent = str(req.get("intent") if req.get("intent") is not None else saved_cfg.get("intent", "")).strip()[:600]
-    # 强度：0..1，缺省用 api.json 或 auto 默认值（0.6）——模型数值再大也落到克制范围
     raw_strength = req.get("strength") if req.get("strength") is not None else saved_cfg.get("strength")
     try:
         strength = float(raw_strength)
@@ -1282,15 +1417,15 @@ def api_auto(req: dict, _=Depends(_auth)):
     try:
         if auto.suggest_ai is not auto._ORIG_SUGGEST_AI:
             d, note, model = auto.suggest_ai(
-                doc.source, config, intent=intent, strength=strength)
+                cur_doc.source, config, intent=intent, strength=strength)
             return {"adjustments": d or {}, "mask_ops": [], "note": note, "model": model, "thinking": ""}
         existing_masks = req.get("existing_masks") if isinstance(req.get("existing_masks"), list) else None
-        allow_masks = bool(req.get("allow_masks", True))
+        allow_masks = False if ws.media_type == "video" else bool(req.get("allow_masks", True))
         thinking_effort = str(req.get("thinking_effort") or "").strip() or None
         raw_budget = req.get("thinking_budget")
         thinking_budget = int(raw_budget) if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool) else None
         res = auto.suggest_ai_rich(
-            doc.source, config, intent=intent, strength=strength,
+            cur_doc.source, config, intent=intent, strength=strength,
             existing_masks=existing_masks, allow_masks=allow_masks,
             thinking_effort=thinking_effort, thinking_budget=thinking_budget,
         )
@@ -1298,7 +1433,7 @@ def api_auto(req: dict, _=Depends(_auth)):
         raise HTTPException(status_code=502, detail=str(exc))
     return {
         "adjustments": res.get("adjustments") or {},
-        "mask_ops": res.get("mask_ops") or [],
+        "mask_ops": [] if ws.media_type == "video" else (res.get("mask_ops") or []),
         "note": res.get("note", ""),
         "model": res.get("model", ""),
         "thinking": res.get("thinking", ""),
@@ -1379,10 +1514,12 @@ def api_ai_chat(req: AiChatReq, _=Depends(_auth)):
 
 
 @app.post("/api/ai/masks/resolve")
-def api_ai_masks_resolve(req: AiMaskResolveReq, _=Depends(_auth)):
-    """解析 AI 返回的蒙版指令：钳制局部参数/几何，并自动调用本地分割引擎生成像素级掩码。"""
+def api_ai_masks_resolve(req: AiMaskResolveReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.media_type == "video":
+        return {"mask_ops": []}
     with _state_lock:
-        src = np.array(doc.source, copy=True) if doc.source is not None else None
+        src = np.array(ws.doc.source, copy=True) if ws.doc.source is not None else None
     sanitized = auto.sanitize_ai_masks(req.masks, float(req.strength))
     resolved = auto.resolve_ai_mask_ops(src, sanitized)
     return {"mask_ops": resolved}
@@ -1418,20 +1555,18 @@ async def api_ai_image_edit(
 
 
 @app.post("/api/mask/ai")
-def api_mask_ai(req: AiMaskReq, _=Depends(_auth)):
-    """AI 蒙版：识别主体/人物/背景/天空，返回掩码数据（前端存入 MaskState）。
-
-    只走本地像素级分割（SAM 2.1 + U²-Net）：图像不出本机、免费、无需配置端点。
-    未识别到目标映射 400，运行环境/模型问题映射 501/502。
-    """
-    _require_doc()
-    with _state_lock:                       # 快照，识别期间允许换图
-        src = np.array(doc.source, copy=True)
+def api_mask_ai(req: AiMaskReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.media_type == "video":
+        raise HTTPException(status_code=400, detail="视频编辑时蒙版不可用")
+    cur_doc = _require_doc(ws)
+    with _state_lock:
+        src = np.array(cur_doc.source, copy=True)
     try:
         return segment.segment_local(src, req.target)
-    except ValueError as exc:                   # 未知目标 / 画面中没有该目标
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except NotImplementedError as exc:          # 未装 onnxruntime / 模型未下载
+    except NotImplementedError as exc:
         raise HTTPException(status_code=501, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -1460,11 +1595,13 @@ def api_ai_models_progress(_=Depends(_auth)):
 
 
 @app.post("/api/ai/depth-relight")
-def api_ai_depth_relight(req: DepthRelightReq, _=Depends(_auth)):
-    """AI 景深立体调色：本地 Depth Anything V2 深度图 -> 前景/远景非破坏性蒙版与调色。"""
-    _require_doc()
+def api_ai_depth_relight(req: DepthRelightReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.media_type == "video":
+        raise HTTPException(status_code=400, detail="视频编辑时蒙版不可用")
+    cur_doc = _require_doc(ws)
     with _state_lock:
-        src = np.array(doc.active_full, copy=True)
+        src = np.array(cur_doc.active_full, copy=True)
     try:
         return auto.suggest_depth_relight(
             src, preset=req.preset, strength=req.strength,
@@ -1477,12 +1614,12 @@ def api_ai_depth_relight(req: DepthRelightReq, _=Depends(_auth)):
 
 
 @app.post("/api/ai/dof/pick")
-def api_ai_dof_pick(req: DepthDofPickReq, _=Depends(_auth)):
-    """AI 景深对焦取点：按画布归一化坐标采样 Depth Anything V2 深度与焦平面预览。"""
-    _require_doc()
+def api_ai_dof_pick(req: DepthDofPickReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    cur_doc = _require_doc(ws)
     try:
         with _state_lock:
-            return doc.pick_dof_focus(req.x, req.y, dof_range=req.dof_range)
+            return cur_doc.pick_dof_focus(req.x, req.y, dof_range=req.dof_range)
     except RuntimeError as exc:
         raise HTTPException(status_code=501, detail=str(exc))
     except Exception as exc:
@@ -1491,12 +1628,12 @@ def api_ai_dof_pick(req: DepthDofPickReq, _=Depends(_auth)):
 
 
 @app.post("/api/ai/dof")
-def api_ai_dof(req: DepthDofReq, _=Depends(_auth)):
-    """AI 调节景深：本地 Depth Anything V2 深度估计 + 光学景深散景渲染。"""
-    _require_doc()
+def api_ai_dof(req: DepthDofReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    cur_doc = _require_doc(ws)
     try:
         with _state_lock:
-            res = doc.apply_dof(
+            res = cur_doc.apply_dof(
                 req.focus, req.aperture,
                 dof_range=req.dof_range,
                 bokeh_highlight=req.bokeh_highlight,
@@ -1506,16 +1643,16 @@ def api_ai_dof(req: DepthDofReq, _=Depends(_auth)):
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(status_code=502, detail=str(exc))
-    _sync_sources()
+    _sync_sources(tab_id)
     return res
 
 
 @app.post("/api/ai/dof/clear")
-def api_ai_dof_clear(_=Depends(_auth)):
-    """清除 AI 景深虚化，恢复原始清晰图像。"""
+def api_ai_dof_clear(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
     with _state_lock:
-        serial = doc.clear_dof()
-    _sync_sources()
+        serial = ws.doc.clear_dof()
+    _sync_sources(tab_id)
     return {"serial": serial, "active": False}
 
 
@@ -1526,14 +1663,15 @@ async def api_ai_color_match(
     strength: float = Form(default=0.75),
     protect_subject: bool = Form(default=False),
     _=Depends(_auth),
+    tab_id: str = Depends(_tab_id),
 ):
-    """AI 参考仿色：从上传参考图或图库参考图提取影调与色彩风格参数。"""
-    _require_doc()
+    ws = _get_ws(tab_id)
+    cur_doc = _require_doc(ws)
     with _state_lock:
-        src = np.array(doc.active_full, copy=True)
+        src = np.array(cur_doc.active_full, copy=True)
         ref_arr = None
         if ref_id is not None:
-            entry = library.get(ref_id)
+            entry = ws.library.get(ref_id)
             if entry is None or entry["doc"].active_full is None:
                 raise HTTPException(status_code=400, detail="参考图像不在图库中")
             ref_arr = np.array(entry["doc"].active_full, copy=True)
@@ -1554,19 +1692,490 @@ async def api_ai_color_match(
 
 
 @app.get("/api/histogram")
-def api_histogram(_=Depends(_auth)):
-    src = _last_frames.get(FULL)
+def api_histogram(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    src = ws.last_frames.get(FULL)
     if src is None:
-        src = _last_frames.get(PREVIEW)
+        src = ws.last_frames.get(PREVIEW)
     if src is None:
-        src = doc.preview_src
+        src = ws.doc.preview_src
     if src is None:
-        src = doc.source
+        src = ws.doc.source
     if src is None:
         return {"master": [0.0] * HIST_BINS, "red": [0.0] * HIST_BINS,
                 "green": [0.0] * HIST_BINS, "blue": [0.0] * HIST_BINS}
     hist = linear_histograms(src)
     return {k: [float(v) for v in arr] for k, arr in hist.items()}
+
+
+# ------------------------------------------------------------ 多标签页管理
+class TabReq(BaseModel):
+    tab_id: str
+
+
+@app.post("/api/tabs/select")
+def api_tab_select(req: TabReq, _=Depends(_auth)):
+    tid = (req.tab_id or "default").strip() or "default"
+    ws = _get_ws(tid)
+    _sync_sources(tid)
+    cur_v = ws.videos.current()
+    return {
+        "tab_id": tid,
+        "media_type": ws.media_type,
+        "images": ws.library.listing(ws.current_image_id()),
+        "videos": ws.videos.listing(),
+        "current_video": cur_v.to_summary(current=True) if cur_v else None,
+        "lut": ws.lut_info(),
+    }
+
+
+@app.post("/api/tabs/close")
+def api_tab_close(req: TabReq, _=Depends(_auth)):
+    tid = (req.tab_id or "").strip()
+    if not tid:
+        return {"ok": True}
+    with _state_lock:
+        ws = _workspaces.get(tid)
+        if ws is not None:
+            ws.cleanup()
+            if tid != "default":
+                _workspaces.pop(tid, None)
+            else:
+                _set_ws_doc(ws, Document())
+    if loop is not None:
+        loop.clear_tab(tid)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------ 视频导入 / 预览 / 截切 / 合并 / LUT 烧入
+def _tab_video_dir(tab_id: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in tab_id) or "default"
+    d = os.path.join(_VIDEO_TMP_ROOT, safe)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _load_video_frame_into_ws(ws: Workspace, asset: video_ops.VideoAsset,
+                              time_sec: float | None = None) -> tuple[float, int]:
+    t = asset.current_time if time_sec is None else float(time_sec)
+    rgb, actual_t, frame_idx = video_ops.read_frame_at(asset, t)
+    asset.current_time = actual_t
+    d = Document(name=asset.name)
+    d._set_source_array(rgb)
+    with _state_lock:
+        _set_ws_doc(ws, d)
+    _sync_sources(ws.tab_id)
+    return actual_t, frame_idx
+
+
+class VideoOpenReq(BaseModel):
+    path: str
+
+
+class VideoSelectReq(BaseModel):
+    id: int
+    time: float | None = None
+
+
+class VideoSeekReq(BaseModel):
+    time: float
+
+
+class VideoTrimReq(BaseModel):
+    id: int | None = None
+    start: float
+    end: float
+    replace: bool = False
+    name: str = ""
+
+
+class VideoSetTrimReq(BaseModel):
+    id: int | None = None
+    start: float
+    end: float
+
+
+class VideoMergeReq(BaseModel):
+    ids: list[int]
+    name: str = ""
+
+
+class LutConfigReq(BaseModel):
+    enabled: bool | None = None
+    strength: float | None = None
+
+
+class LutExportReq(BaseModel):
+    adjustments: dict = {}
+    size: int = 33
+    title: str = "FernLens Grade"
+
+
+class VideoExportReq(BaseModel):
+    video_ids: list[int] | None = None
+    adjustments: dict = {}
+    use_lut: bool = True
+    lut_strength: float | None = None
+    output_path: str = ""
+
+
+@app.post("/api/video/open")
+def api_video_open(req: VideoOpenReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.media_type == "photo":
+        raise HTTPException(status_code=400, detail="当前标签页已导入照片，不能再导入视频。请新建标签页后导入。")
+    if not os.path.isfile(req.path):
+        raise HTTPException(status_code=400, detail=f"找不到视频文件：{req.path}")
+    try:
+        vid = ws.videos.next_id()
+        asset, first_rgb = video_ops.probe_video(req.path, vid, temp_file=False)
+        ws.videos.add(asset)
+        d = Document(name=asset.name)
+        d._set_source_array(first_rgb)
+        with _state_lock:
+            _set_ws_doc(ws, d)
+        _sync_sources(tab_id)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "video": asset.to_summary(current=True),
+        "videos": ws.videos.listing(),
+        "media_type": ws.media_type,
+        "lut": ws.lut_info(),
+    }
+
+
+@app.post("/api/video/open-upload")
+async def api_video_open_upload(file: UploadFile = File(...), _=Depends(_auth),
+                                tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.media_type == "photo":
+        raise HTTPException(status_code=400, detail="当前标签页已导入照片，不能再导入视频。请新建标签页后导入。")
+    filename = file.filename or "video.mp4"
+    ext = os.path.splitext(filename)[1].lower() or ".mp4"
+    tmp_path = os.path.join(_tab_video_dir(tab_id), f"in_{uuid.uuid4().hex[:10]}{ext}")
+    try:
+        with open(tmp_path, "wb") as fp:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                fp.write(chunk)
+        vid = ws.videos.next_id()
+        base_name = os.path.splitext(os.path.basename(filename))[0]
+        asset, first_rgb = video_ops.probe_video(tmp_path, vid, name=base_name, temp_file=True)
+        ws.videos.add(asset)
+        d = Document(name=asset.name)
+        d._set_source_array(first_rgb)
+        with _state_lock:
+            _set_ws_doc(ws, d)
+        _sync_sources(tab_id)
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise HTTPException(status_code=400, detail=f"视频导入失败：{exc}")
+    return {
+        "video": asset.to_summary(current=True),
+        "videos": ws.videos.listing(),
+        "media_type": ws.media_type,
+        "lut": ws.lut_info(),
+    }
+
+
+@app.get("/api/video/library")
+def api_video_library(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    cur = ws.videos.current()
+    return {
+        "videos": ws.videos.listing(),
+        "current": cur.to_summary(current=True) if cur else None,
+        "media_type": ws.media_type,
+        "lut": ws.lut_info(),
+        "ffmpeg": video_ops.has_ffmpeg(),
+    }
+
+
+@app.post("/api/video/select")
+def api_video_select(req: VideoSelectReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    asset = ws.videos.get(req.id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="视频片段不在图库中")
+    ws.videos.current_id = asset.id
+    try:
+        actual_t, _ = _load_video_frame_into_ws(ws, asset, req.time)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "video": asset.to_summary(current=True),
+        "videos": ws.videos.listing(),
+        "time": round(actual_t, 3),
+        "serial": ws.doc.serial,
+    }
+
+
+@app.post("/api/video/remove")
+def api_video_remove(req: SelectReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.videos.get(req.id) is None:
+        raise HTTPException(status_code=400, detail="视频片段不在图库中")
+    was_cur = ws.videos.current_id == req.id
+    nxt = ws.videos.remove(req.id)
+    if nxt is None:
+        with _state_lock:
+            _set_ws_doc(ws, Document())
+        _sync_sources(tab_id)
+    elif was_cur:
+        _load_video_frame_into_ws(ws, nxt)
+    return {
+        "videos": ws.videos.listing(),
+        "current": nxt.to_summary(current=True) if nxt else None,
+        "media_type": ws.media_type,
+    }
+
+
+@app.get("/api/video/{video_id}/thumb")
+def api_video_thumb(video_id: int, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    asset = ws.videos.get(video_id)
+    if asset is None or not asset.thumb_jpeg:
+        raise HTTPException(status_code=404, detail="视频缩略图不存在")
+    return Response(content=asset.thumb_jpeg, media_type="image/jpeg")
+
+
+@app.post("/api/video/seek")
+def api_video_seek(req: VideoSeekReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    asset = ws.videos.current()
+    if asset is None:
+        raise HTTPException(status_code=400, detail="未打开视频")
+    try:
+        actual_t, frame_idx = _load_video_frame_into_ws(ws, asset, req.time)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "time": round(actual_t, 3),
+        "frame_index": frame_idx,
+        "serial": ws.doc.serial,
+        "width": asset.width,
+        "height": asset.height,
+    }
+
+
+@app.post("/api/video/set-trim")
+def api_video_set_trim(req: VideoSetTrimReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    asset = ws.videos.get(req.id) if req.id is not None else ws.videos.current()
+    if asset is None:
+        raise HTTPException(status_code=400, detail="未找到视频片段")
+    s = float(np.clip(req.start, 0.0, max(0.0, asset.duration - 0.05)))
+    e = float(np.clip(req.end, s + 0.05, asset.duration))
+    asset.trim_start = s
+    asset.trim_end = e
+    return {"video": asset.to_summary(current=(asset.id == ws.videos.current_id)),
+            "videos": ws.videos.listing()}
+
+
+@app.post("/api/video/trim")
+def api_video_trim(req: VideoTrimReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    """将视频片段按 [start, end] 真实截切为新视频（或替换原片段）并展示在胶卷条。"""
+    ws = _get_ws(tab_id)
+    asset = ws.videos.get(req.id) if req.id is not None else ws.videos.current()
+    if asset is None:
+        raise HTTPException(status_code=400, detail="未找到要截切的视频")
+    try:
+        new_id = ws.videos.next_id()
+        trimmed, first_rgb = video_ops.trim_video_clip(
+            asset, req.start, req.end, _tab_video_dir(tab_id), new_id, new_name=req.name)
+        if req.replace:
+            ws.videos.remove(asset.id)
+        ws.videos.add(trimmed)
+        d = Document(name=trimmed.name)
+        d._set_source_array(first_rgb)
+        with _state_lock:
+            _set_ws_doc(ws, d)
+        _sync_sources(tab_id)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "video": trimmed.to_summary(current=True),
+        "videos": ws.videos.listing(),
+    }
+
+
+@app.post("/api/video/merge")
+def api_video_merge(req: VideoMergeReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    """将多段已导入视频合并为一段新视频并展示在胶卷条。"""
+    ws = _get_ws(tab_id)
+    clips = [ws.videos.get(i) for i in req.ids]
+    clips = [c for c in clips if c is not None]
+    if len(clips) < 2:
+        raise HTTPException(status_code=400, detail="请至少选择 2 段有效视频进行合并")
+    try:
+        new_id = ws.videos.next_id()
+        merged, first_rgb = video_ops.merge_video_clips(
+            clips, _tab_video_dir(tab_id), new_id, new_name=req.name)
+        ws.videos.add(merged)
+        d = Document(name=merged.name)
+        d._set_source_array(first_rgb)
+        with _state_lock:
+            _set_ws_doc(ws, d)
+        _sync_sources(tab_id)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "video": merged.to_summary(current=True),
+        "videos": ws.videos.listing(),
+    }
+
+
+# ------------------------------------------------------------ 3D LUT (.cube) 导入/配置/导出
+@app.post("/api/lut/upload")
+async def api_lut_upload(file: UploadFile = File(...), _=Depends(_auth),
+                         tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    data = await file.read()
+    try:
+        text = data.decode("utf-8", errors="ignore")
+        name = os.path.splitext(os.path.basename(file.filename or "LUT"))[0]
+        lut = video_ops.parse_cube_lut(text, name=name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"LUT 解析失败：{exc}")
+    ws.lut = lut
+    ws.lut_enabled = True
+    ws.lut_strength = 100.0
+    return {"lut": ws.lut_info()}
+
+
+@app.post("/api/lut/config")
+def api_lut_config(req: LutConfigReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if ws.lut is None:
+        return {"lut": None}
+    if req.enabled is not None:
+        ws.lut_enabled = bool(req.enabled)
+    if req.strength is not None:
+        ws.lut_strength = float(np.clip(req.strength, 0.0, 100.0))
+    return {"lut": ws.lut_info()}
+
+
+@app.post("/api/lut/clear")
+def api_lut_clear(_=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    ws.lut = None
+    return {"lut": None}
+
+
+@app.post("/api/lut/export")
+def api_lut_export(req: LutExportReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    params = adjustments_from_dict(req.adjustments)
+    lut, lut_str = ws.active_lut()
+    text = video_ops.export_adjustments_to_cube(
+        params, size=req.size, title=req.title or "FernLens Grade",
+        extra_lut=lut, lut_strength=lut_str,
+    )
+    return Response(
+        content=text.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="fernlens-grade.cube"'},
+    )
+
+
+# ------------------------------------------------------------ 视频烧入 LUT 与调色导出
+@app.post("/api/video/export")
+def api_video_export(req: VideoExportReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    if req.video_ids:
+        clips = [ws.videos.get(i) for i in req.video_ids]
+        clips = [c for c in clips if c is not None]
+    else:
+        cur = ws.videos.current()
+        clips = [cur] if cur is not None else []
+    if not clips:
+        raise HTTPException(status_code=400, detail="没有可导出的视频片段")
+
+    params = adjustments_from_dict(req.adjustments)
+    params.masks = []
+    lut, lut_str = ws.active_lut() if req.use_lut else (None, 0.0)
+    if req.use_lut and ws.lut is not None and req.lut_strength is not None:
+        lut = ws.lut
+        lut_str = float(np.clip(req.lut_strength / 100.0, 0.0, 1.0))
+
+    job_id = uuid.uuid4().hex[:12]
+    safe_base = "".join(c if c.isalnum() or c in ("-", "_", " ") else "_" for c in clips[0].name).strip() or "video"
+    filename = f"{safe_base}_graded.mp4"
+    out_path = req.output_path.strip() if req.output_path.strip() else os.path.join(
+        _tab_video_dir(tab_id), f"export_{job_id}.mp4")
+    if not os.path.splitext(out_path)[1]:
+        out_path += ".mp4"
+
+    job = {
+        "job_id": job_id,
+        "status": "running",
+        "progress": 0,
+        "done_frames": 0,
+        "total_frames": 0,
+        "error": "",
+        "path": out_path,
+        "filename": filename,
+    }
+    _export_jobs[job_id] = job
+
+    def _progress(done: int, total: int):
+        job["done_frames"] = int(done)
+        job["total_frames"] = int(total)
+        job["progress"] = int(round(100.0 * done / max(total, 1)))
+
+    def _run_export():
+        try:
+            video_ops.export_graded_video(
+                clips, params, out_path,
+                lut=lut, lut_strength=lut_str,
+                on_progress=_progress,
+            )
+            job["progress"] = 100
+            job["status"] = "done"
+        except Exception as exc:
+            traceback.print_exc()
+            job["status"] = "error"
+            job["error"] = str(exc)
+
+    if SYNC_MODE:
+        _run_export()
+    else:
+        threading.Thread(target=_run_export, daemon=True, name=f"export-{job_id}").start()
+
+    return {"job_id": job_id, "status": job["status"], "progress": job["progress"],
+            "filename": filename, "output_path": out_path}
+
+
+@app.get("/api/video/export/status/{job_id}")
+def api_video_export_status(job_id: str, _=Depends(_auth)):
+    job = _export_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="导出任务不存在")
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "progress": job["progress"],
+        "done_frames": job["done_frames"],
+        "total_frames": job["total_frames"],
+        "error": job["error"],
+        "filename": job["filename"],
+        "output_path": job["path"],
+    }
+
+
+@app.get("/api/video/export/download/{job_id}")
+def api_video_export_download(job_id: str, _=Depends(_auth)):
+    job = _export_jobs.get(job_id)
+    if job is None or job["status"] != "done" or not os.path.exists(job["path"]):
+        raise HTTPException(status_code=404, detail="导出文件尚未就绪")
+    return FileResponse(job["path"], media_type="video/mp4", filename=job["filename"])
 
 
 # ------------------------------------------------------------ WebSocket
@@ -1597,8 +2206,14 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(default="")):
                 edge = int(data.get("edge") or 0)
             except (TypeError, ValueError):
                 edge = 0
+            tab_id = str(data.get("tab_id") or "default").strip() or "default"
+            wsp = _get_ws(tab_id)
             params = adjustments_from_dict(data.get("adjustments"))
-            loop.submit(params, kind, client_rid=rid, edge=edge)
+            if wsp.media_type == "video":
+                params.masks = []
+            lut, lut_str = wsp.active_lut()
+            loop.submit(params, kind, client_rid=rid, edge=edge,
+                        tab_id=tab_id, lut=lut, lut_strength=lut_str)
     except WebSocketDisconnect:
         pass
     finally:

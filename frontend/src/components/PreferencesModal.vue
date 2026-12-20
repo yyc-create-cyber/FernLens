@@ -1,22 +1,24 @@
 <script setup lang="ts">
 import { NModal, NButton } from 'naive-ui'
 import { useEditor, closePrefs } from '@/stores/editor'
-import { applyTheme, themeId, type ThemeId } from '@/lib/theme'
-import { lang, setLang, t, type Lang } from '@/lib/i18n'
+import {
+  THEME_LIST, themeFamily, effectiveMode, supportsModeSwitch,
+  setThemeFamily, setThemeMode, type ThemeMeta,
+} from '@/lib/theme'
+import { lang, setLang, t, tx, type Lang } from '@/lib/i18n'
 import Icon from '@/components/Icon'
 
 const store = useEditor()
-
-const THEMES: { id: ThemeId; canvas: string; bar: string; textColor: string; blur: boolean }[] = [
-  { id: 'light', canvas: '#ffffff', bar: 'rgba(195, 228, 255, 0.85)', textColor: '#0a0f1c', blur: true },
-  { id: 'dark',  canvas: '#000000', bar: 'rgba(12, 34, 78, 0.88)',   textColor: '#ffffff', blur: true },
-  { id: 'art',   canvas: '#ebd5b3', bar: '#e2c596',                  textColor: '#16110b', blur: false },
-]
 
 const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: string }[] = [
   { id: 'zh', labelKey: 'prefs.lang.zh', badge: '中' },
   { id: 'en', labelKey: 'prefs.lang.en', badge: 'EN' },
 ]
+
+function previewOf(item: ThemeMeta) {
+  const mode = item.supportsModes ? effectiveMode.value : (item.fixedMode ?? 'dark')
+  return item.preview[mode]
+}
 </script>
 
 <template>
@@ -34,38 +36,42 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
         <div class="block-title">{{ t('prefs.themeLabel') }}</div>
         <div class="theme-grid">
           <button
-            v-for="item in THEMES"
-            :key="item.id"
+            v-for="item in THEME_LIST"
+            :key="item.family"
             type="button"
             class="theme-card"
-            :class="{ active: themeId === item.id }"
-            @click="applyTheme(item.id)"
+            :class="{ active: themeFamily === item.family }"
+            @click="setThemeFamily(item.family)"
           >
-            <div class="theme-preview" :style="{ background: item.canvas, color: item.textColor }">
+            <div
+              class="theme-preview"
+              :style="{ background: previewOf(item).canvas, color: previewOf(item).textColor }"
+            >
               <div
                 class="pv-top"
-                :style="{ background: item.bar, backdropFilter: item.blur ? 'blur(8px)' : 'none' }"
+                :style="{ background: previewOf(item).bar, backdropFilter: previewOf(item).blur ? 'blur(8px)' : 'none' }"
               >
-                <span class="pv-dot" :style="{ background: item.textColor }" />
-                <span class="pv-pill" :style="{ background: item.textColor }" />
+                <span class="pv-dot" :style="{ background: previewOf(item).accent }" />
+                <span class="pv-pill" :style="{ background: previewOf(item).textColor }" />
               </div>
               <div class="pv-body">
                 <div class="pv-canvas" />
                 <div
                   class="pv-side"
-                  :style="{ background: item.bar, backdropFilter: item.blur ? 'blur(8px)' : 'none' }"
+                  :style="{ background: previewOf(item).bar, backdropFilter: previewOf(item).blur ? 'blur(8px)' : 'none' }"
                 >
-                  <span class="pv-line" :style="{ background: item.textColor }" />
-                  <span class="pv-line short" :style="{ background: item.textColor }" />
+                  <span class="pv-line" :style="{ background: previewOf(item).accent }" />
+                  <span class="pv-line short" :style="{ background: previewOf(item).textColor }" />
                 </div>
               </div>
             </div>
             <div class="theme-meta">
               <div class="theme-name">
-                <Icon v-if="themeId === item.id" name="ai" :size="12" />
-                <span>{{ t(`prefs.theme.${item.id}.name` as any) }}</span>
+                <Icon v-if="themeFamily === item.family" name="ai" :size="12" />
+                <span>{{ item.name }}</span>
+                <span v-if="item.supportsModes" class="mode-tag">D/L</span>
               </div>
-              <div class="theme-desc">{{ t(`prefs.theme.${item.id}.desc` as any) }}</div>
+              <div class="theme-desc">{{ t(`prefs.theme.${item.family}.desc` as any) }}</div>
             </div>
           </button>
         </div>
@@ -88,7 +94,37 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
         </div>
       </div>
 
+      <!-- 主题弹窗底部：深浅色调节入口（若当前主题不支持深浅色则显示为灰色禁用） -->
       <div class="prefs-footer">
+        <div
+          class="mode-switch-box"
+          :class="{ disabled: !supportsModeSwitch }"
+          :title="supportsModeSwitch ? t('prefs.modeLabel') : t('prefs.modeUnsupported')"
+        >
+          <span class="mode-label">{{ t('prefs.modeLabel') }}</span>
+          <div class="mode-seg">
+            <button
+              type="button"
+              class="mode-btn"
+              :class="{ on: supportsModeSwitch && effectiveMode === 'dark' }"
+              :disabled="!supportsModeSwitch"
+              @click="setThemeMode('dark')"
+            >
+              <Icon name="moon" :size="12" />
+              <span>{{ tx('深色', 'Dark') }}</span>
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              :class="{ on: supportsModeSwitch && effectiveMode === 'light' }"
+              :disabled="!supportsModeSwitch"
+              @click="setThemeMode('light')"
+            >
+              <Icon name="sun" :size="12" />
+              <span>{{ tx('浅色', 'Light') }}</span>
+            </button>
+          </div>
+        </div>
         <NButton type="primary" size="small" @click="closePrefs">{{ t('prefs.close') }}</NButton>
       </div>
     </div>
@@ -97,7 +133,7 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
 
 <style scoped>
 .prefs-modal {
-  width: min(520px, 92vw);
+  width: min(620px, 94vw);
   max-height: 88vh;
   overflow-y: auto;
   border-radius: var(--r-3);
@@ -117,7 +153,7 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   color: var(--text);
 }
 .prefs-sub {
-  margin: 0 0 16px;
+  margin: 0 0 14px;
   font-size: 11.5px;
   color: var(--text-3);
 }
@@ -125,17 +161,17 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
 }
 .theme-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 9px;
 }
 .theme-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   padding: 8px;
   border-radius: 10px;
   border: 1.5px solid var(--line-2);
@@ -154,7 +190,7 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   box-shadow: 0 0 0 1px var(--accent-line);
 }
 .theme-preview {
-  height: 68px;
+  height: 58px;
   border-radius: 7px;
   overflow: hidden;
   border: 1px solid var(--line-2);
@@ -162,7 +198,7 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   flex-direction: column;
 }
 .pv-top {
-  height: 14px;
+  height: 13px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -170,10 +206,9 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   border-bottom: 1px solid rgba(128, 128, 128, 0.22);
 }
 .pv-dot {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  opacity: 0.7;
 }
 .pv-pill {
   width: 24px;
@@ -189,8 +224,8 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   flex: 1;
 }
 .pv-side {
-  width: 34px;
-  padding: 7px 5px;
+  width: 32px;
+  padding: 6px 5px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -199,7 +234,7 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
 .pv-line {
   height: 3px;
   border-radius: 99px;
-  opacity: 0.55;
+  opacity: 0.8;
 }
 .pv-line.short {
   width: 65%;
@@ -218,8 +253,19 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   font-weight: 600;
   color: var(--text);
 }
+.mode-tag {
+  margin-left: auto;
+  padding: 0 5px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 9px;
+  font-weight: 600;
+}
 .theme-desc {
-  font-size: 10.5px;
+  font-size: 10px;
   line-height: 1.35;
   color: var(--text-3);
 }
@@ -232,7 +278,7 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 9px;
   border: 1.5px solid var(--line-2);
   background: var(--surface-1);
@@ -265,6 +311,63 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
 }
 .prefs-footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.mode-switch-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.mode-switch-box.disabled {
+  opacity: 0.42;
+  filter: grayscale(1);
+}
+.mode-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+.mode-switch-box.disabled .mode-label {
+  color: var(--text-3);
+}
+.mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface-1);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.14s var(--ease), color 0.14s var(--ease);
+}
+.mode-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.mode-btn.on {
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+.mode-btn:disabled {
+  cursor: not-allowed;
+  color: var(--text-3);
 }
 </style>

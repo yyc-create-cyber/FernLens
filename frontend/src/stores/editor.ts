@@ -12,7 +12,10 @@ import type {
   MaskShape, MaskState, PickerState, WheelState,
 } from '@/api/types'
 import * as api from '@/api/client'
-import type { AiConfig, HistData, LibraryItem, LocalModelsStatus, RectNorm, ServerEvent } from '@/api/client'
+import type {
+  AiConfig, HistData, LibraryItem, LocalModelsStatus, LutInfo, MediaType,
+  RectNorm, ServerEvent, VideoItem,
+} from '@/api/client'
 import { presetColor, CURVE_CHANNEL_LABELS, RANGE_LABELS } from '@/lib/presets'
 import {
   BUILTIN_FILTERS, applyLook, downloadJson, filterFileName, filterToFile,
@@ -131,7 +134,17 @@ function loadEnhancedGlass(): boolean {
   }
 }
 
+export interface WorkspaceTab {
+  id: string
+  title: string
+  mediaType: MediaType
+}
+
 const state = reactive({
+  // 多标签页工作区（互相完全隔离）
+  tabs: [{ id: 'default', title: '', mediaType: 'none' as MediaType }] as WorkspaceTab[],
+  activeTabId: 'default',
+  mediaType: 'none' as MediaType,
   loaded: false,
   busy: false,
   connected: false,
@@ -154,6 +167,19 @@ const state = reactive({
   // 多图图库：每张图独立参数（imageParams），当前图 currentImageId
   library: [] as LibraryItem[],
   currentImageId: null as number | null,
+  // 视频图库 & 播放/截切/合并/LUT 状态
+  videoLibrary: [] as VideoItem[],
+  currentVideoId: null as number | null,
+  videoTime: 0,
+  videoDuration: 0,
+  videoFps: 24,
+  videoTrimStart: 0,
+  videoTrimEnd: 0,
+  videoPlaying: false,
+  videoBusy: false,
+  videoExporting: false,
+  videoExportProgress: 0,
+  lutInfo: null as LutInfo | null,
   // AI 设置（顶栏打开，持久化到程序目录 api.json）
   aiConfig: api.emptyAiConfig(),
   aiIntent: '',
@@ -182,6 +208,10 @@ const state = reactive({
   // 取色模式：null=未激活 | 'new'=新建取色点 | number=重新取色第 i 个
   pickTarget: null as null | 'new' | number,
   pickSelected: null as number | null,
+  pickWarning: '',
+  // 顶部浮层提示（如取色无效、图片/视频互斥等显著提醒）
+  toastMessage: '',
+  toastKind: 'info' as 'info' | 'warn' | 'error',
   // 编辑模式（对照旧 PreviewWidget.set_edit_mode / crop / stamp）
   editMode: null as null | 'crop' | 'stamp' | 'mask',
   maskSelected: null as number | null,
@@ -211,7 +241,7 @@ const state = reactive({
   maskHover: false,
   maskReveal: false,
   // 右侧当前激活的面板 Tab（与 App.vue 同步）
-  activeTab: 'light' as 'light' | 'color' | 'mask' | 'effects' | 'filter' | 'stamp' | 'history',
+  activeTab: 'light' as 'light' | 'color' | 'mask' | 'denoise' | 'effects' | 'filter' | 'stamp' | 'history',
   // 侧栏子区快速跳转（例如 topbar 菜单点「蒙版 / 取色 / 分级」时自动展开并滚动到位）
   sidebarSection: '' as string,
   sidebarSectionSeq: 0,
@@ -225,10 +255,49 @@ const state = reactive({
   activeFilter: '',
 })
 
-// 每图独立状态（非响应式：体积大且只在切换时整体读写）
-const imageParams = new Map<number, Adjustments>()      // id -> 调色参数
-const originalBmps = new Map<number, ImageBitmap>()     // id -> 对比用原位图
-const originalBlobs = new Map<number, Blob>()           // id -> 上传的原始字节（浏览器模式）
+// 每图/每标签页独立状态（非响应式：体积大且只在切换时整体读写）
+let imageParams = new Map<number, Adjustments>()      // id -> 调色参数
+let originalBmps = new Map<number, ImageBitmap>()     // id -> 对比用原位图
+let originalBlobs = new Map<number, Blob>()           // id -> 上传的原始字节（浏览器模式）
+let videoParams = new Map<number, Adjustments>()      // videoId -> 调色参数
+
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|avi|webm|m4v|flv|wmv|mpg|mpeg)$/i
+export function isVideoName(name: string): boolean {
+  return VIDEO_EXT_RE.test(name.trim())
+}
+export function isVideoFile(file: File): boolean {
+  return file.type.startsWith('video/') || isVideoName(file.name)
+}
+
+interface TabSnapshot {
+  mediaType: MediaType
+  loaded: boolean
+  width: number
+  height: number
+  serial: number
+  adjustments: Adjustments
+  library: LibraryItem[]
+  currentImageId: number | null
+  videoLibrary: VideoItem[]
+  currentVideoId: number | null
+  videoTime: number
+  videoDuration: number
+  videoFps: number
+  videoTrimStart: number
+  videoTrimEnd: number
+  lutInfo: LutInfo | null
+  activeTab: EditorTab
+  activeFilter: string
+  status: string
+  imageParams: Map<number, Adjustments>
+  originalBmps: Map<number, ImageBitmap>
+  originalBlobs: Map<number, Blob>
+  videoParams: Map<number, Adjustments>
+  histories: Map<number, HistoryRec>
+}
+
+const tabSnapshots = new Map<string, TabSnapshot>()
+let tabSeq = 1
 
 export function aiConfigured(): boolean {
   return api.aiConfigComplete(state.aiConfig)
@@ -457,7 +526,7 @@ interface HistoryRec { steps: HistoryStep[]; index: number; bytes: number }
 const HISTORY_MAX_STEPS = 120
 const HISTORY_MAX_BYTES = 64 * 1024 * 1024
 const HISTORY_MERGE_MS = 900          // 同字段连续调整的合并窗口
-const HISTORIES = new Map<number, HistoryRec>()
+let HISTORIES = new Map<number, HistoryRec>()
 let historyMuted = false
 let pendingLabel = ''                     // 下个 sendFull 要用的描述（裁剪/旋转/重置）
 
@@ -465,12 +534,13 @@ const FIELD_LABELS: Record<string, string> = {
   temperature: '色温', tint: '色调', exposure: '曝光', contrast: '对比度',
   highlights: '高光', shadows: '阴影', whites: '白色', blacks: '黑色',
   saturation: '饱和度', vibrance: '自然饱和度', blackwhite: '黑白',
-  clarity: '清晰度', denoise: '降噪', sharpen: '锐度', dehaze: '去朦胧',
+  clarity: '清晰度', denoise: '降噪', denoise_color: '降噪-杂色', grain: '增加噪点',
+  sharpen: '锐度', dehaze: '去朦胧',
 }
 
-/** 历史描述要覆盖的字段（比 TONE_FIELDS 多效果四件套）。 */
+/** 历史描述要覆盖的字段（比 TONE_FIELDS 多效果与降噪）。 */
 const HISTORY_FIELDS = [
-  ...TONE_FIELDS, 'clarity', 'denoise', 'sharpen', 'dehaze',
+  ...TONE_FIELDS, 'clarity', 'denoise', 'denoise_color', 'grain', 'sharpen', 'dehaze',
 ] as const
 
 function fmtNum(v: number): string {
@@ -703,8 +773,26 @@ async function _ensureOriginal(id: number): Promise<void> {
   if (state.currentImageId === id) state.originalBmp = bmp     // 竞态防护：迟到的解码不覆盖新图
 }
 
+function _syncActiveTabBadge(title?: string): void {
+  const cur = state.tabs.find(t => t.id === state.activeTabId)
+  if (!cur) return
+  cur.mediaType = state.mediaType
+  if (title !== undefined) cur.title = title
+  else if (state.mediaType === 'photo') {
+    const img = state.library.find(i => i.id === state.currentImageId)
+    cur.title = img?.name || cur.title
+  } else if (state.mediaType === 'video') {
+    const vid = state.videoLibrary.find(v => v.id === state.currentVideoId)
+    cur.title = vid?.name || cur.title
+  } else {
+    cur.title = ''
+  }
+}
+
 function _applyLoaded(meta: { id: number; name?: string; width: number; height: number;
                               serial: number; dof?: api.DofParams | null }, status = ''): void {
+  stopVideoPlay()
+  state.mediaType = 'photo'
   state.currentImageId = meta.id
   state.width = meta.width
   state.height = meta.height
@@ -733,6 +821,7 @@ function _applyLoaded(meta: { id: number; name?: string; width: number; height: 
   state.activeFilter = ''
   state.loaded = true
   state.status = status
+  _syncActiveTabBadge(meta.name)
   beginHistory()                       // 每图独立历史：首次打开以当前参数为第 1 步
   state.histogram = null
   void _ensureOriginal(meta.id)
@@ -741,13 +830,26 @@ function _applyLoaded(meta: { id: number; name?: string; width: number; height: 
 }
 
 export async function refreshLibrary(): Promise<void> {
-  try { state.library = (await api.getLibrary()).images } catch { /* 忽略 */ }
+  try {
+    const r = await api.getLibrary()
+    state.library = r.images
+    if (state.mediaType === 'photo') _syncActiveTabBadge()
+  } catch { /* 忽略 */ }
 }
 
-/** 页面加载时恢复服务端已有图库（F5 后参数不保，图像与文档状态仍在）。 */
+/** 页面加载时恢复服务端元数据与已有图库/视频库。 */
 export async function initLibrary(): Promise<void> {
+  try {
+    state.meta = await api.getMeta()
+  } catch { /* 忽略 */ }
   if (state.loaded) return
   try {
+    const vres = await api.getVideoLibrary()
+    if (vres.videos.length > 0 && vres.current) {
+      state.lutInfo = vres.lut
+      _applyVideoLoaded(vres.current, vres.videos)
+      return
+    }
     const r = await api.getLibrary()
     state.library = r.images
     const cur = r.images.find(i => i.current)
@@ -758,23 +860,233 @@ export async function initLibrary(): Promise<void> {
   } catch { /* 服务端未就绪等情况忽略 */ }
 }
 
-/** 浏览器模式：一次导入多张（依次上传入列，选中新导入的最后一张）。 */
+function _stashCurrentTab(): void {
+  stopVideoPlay()
+  _stashParams()
+  if (state.mediaType === 'video' && state.currentVideoId !== null) {
+    videoParams.set(
+      state.currentVideoId,
+      JSON.parse(JSON.stringify(toRaw(state.adjustments))) as Adjustments,
+    )
+  }
+  tabSnapshots.set(state.activeTabId, {
+    mediaType: state.mediaType,
+    loaded: state.loaded,
+    width: state.width,
+    height: state.height,
+    serial: state.serial,
+    adjustments: JSON.parse(JSON.stringify(toRaw(state.adjustments))) as Adjustments,
+    library: state.library.map(it => ({ ...it })),
+    currentImageId: state.currentImageId,
+    videoLibrary: state.videoLibrary.map(v => ({ ...v })),
+    currentVideoId: state.currentVideoId,
+    videoTime: state.videoTime,
+    videoDuration: state.videoDuration,
+    videoFps: state.videoFps,
+    videoTrimStart: state.videoTrimStart,
+    videoTrimEnd: state.videoTrimEnd,
+    lutInfo: state.lutInfo ? { ...state.lutInfo } : null,
+    activeTab: state.activeTab,
+    activeFilter: state.activeFilter,
+    status: state.status,
+    imageParams,
+    originalBmps,
+    originalBlobs,
+    videoParams,
+    histories: HISTORIES,
+  })
+}
+
+function _clearCanvasBitmaps(): void {
+  state.previewFrame?.bmp.close()
+  state.fullFrame?.bmp.close()
+  state.previewFrame = null
+  state.fullFrame = null
+  state.geomW = 0
+  state.geomH = 0
+  state.originalBmp = null
+  state.histogram = null
+  newestRid = -1
+}
+
+function _resetToEmptyWorkspace(): void {
+  state.mediaType = 'none'
+  state.loaded = false
+  state.width = 0
+  state.height = 0
+  state.serial = 0
+  state.adjustments = defaultAdjustments()
+  state.library = []
+  state.currentImageId = null
+  state.videoLibrary = []
+  state.currentVideoId = null
+  state.videoTime = 0
+  state.videoDuration = 0
+  state.videoFps = 24
+  state.videoTrimStart = 0
+  state.videoTrimEnd = 0
+  state.videoPlaying = false
+  state.videoBusy = false
+  state.lutInfo = null
+  state.activeFilter = ''
+  state.history = []
+  state.historyIndex = -1
+  state.status = ''
+  _clearCanvasBitmaps()
+  _resetEditState()
+}
+
+export async function createWorkspaceTab(): Promise<void> {
+  _stashCurrentTab()
+  const id = `tab_${++tabSeq}_${Date.now().toString(36)}`
+  state.tabs.push({ id, title: '', mediaType: 'none' })
+  state.activeTabId = id
+  api.setClientTabId(id)
+  imageParams = new Map()
+  originalBmps = new Map()
+  originalBlobs = new Map()
+  videoParams = new Map()
+  HISTORIES = new Map()
+  _resetToEmptyWorkspace()
+  try {
+    await api.selectTabApi(id)
+  } catch { /* ignore */ }
+}
+
+export async function switchWorkspaceTab(tabId: string): Promise<void> {
+  if (tabId === state.activeTabId) return
+  if (!state.tabs.some(t => t.id === tabId)) return
+  _stashCurrentTab()
+  state.activeTabId = tabId
+  api.setClientTabId(tabId)
+  const snap = tabSnapshots.get(tabId)
+  _clearCanvasBitmaps()
+  _resetEditState()
+  if (snap) {
+    imageParams = snap.imageParams
+    originalBmps = snap.originalBmps
+    originalBlobs = snap.originalBlobs
+    videoParams = snap.videoParams
+    HISTORIES = snap.histories
+    state.mediaType = snap.mediaType
+    state.loaded = snap.loaded
+    state.width = snap.width
+    state.height = snap.height
+    state.serial = snap.serial
+    state.adjustments = snap.adjustments
+    state.library = snap.library
+    state.currentImageId = snap.currentImageId
+    state.videoLibrary = snap.videoLibrary
+    state.currentVideoId = snap.currentVideoId
+    state.videoTime = snap.videoTime
+    state.videoDuration = snap.videoDuration
+    state.videoFps = snap.videoFps
+    state.videoTrimStart = snap.videoTrimStart
+    state.videoTrimEnd = snap.videoTrimEnd
+    state.lutInfo = snap.lutInfo
+    state.activeTab = (snap.mediaType === 'video' && snap.activeTab === 'mask') ? 'light' : snap.activeTab
+    state.activeFilter = snap.activeFilter
+    state.status = snap.status
+    syncHistoryView()
+  } else {
+    imageParams = new Map()
+    originalBmps = new Map()
+    originalBlobs = new Map()
+    videoParams = new Map()
+    HISTORIES = new Map()
+    _resetToEmptyWorkspace()
+  }
+  try {
+    const info = await api.selectTabApi(tabId)
+    state.lutInfo = info.lut
+    if (state.mediaType === 'photo' && state.currentImageId !== null) {
+      void _ensureOriginal(state.currentImageId)
+    }
+    if (state.loaded) sendFull()
+  } catch { /* ignore */ }
+}
+
+export async function closeWorkspaceTab(tabId: string): Promise<void> {
+  const idx = state.tabs.findIndex(t => t.id === tabId)
+  if (idx < 0) return
+  const wasActive = tabId === state.activeTabId
+  if (wasActive) stopVideoPlay()
+
+  // 清理该标签页缓存位图
+  const snap = wasActive ? null : tabSnapshots.get(tabId)
+  const bmpsToClose = wasActive ? originalBmps : snap?.originalBmps
+  if (bmpsToClose) {
+    for (const b of bmpsToClose.values()) b.close()
+  }
+  tabSnapshots.delete(tabId)
+  try {
+    await api.closeTabApi(tabId)
+  } catch { /* ignore */ }
+
+  if (state.tabs.length <= 1) {
+    // 最后一个标签页：重置为空白工作区
+    imageParams = new Map()
+    originalBmps = new Map()
+    originalBlobs = new Map()
+    videoParams = new Map()
+    HISTORIES = new Map()
+    _resetToEmptyWorkspace()
+    state.tabs[0].title = ''
+    state.tabs[0].mediaType = 'none'
+    return
+  }
+
+  state.tabs.splice(idx, 1)
+  if (wasActive) {
+    const nextTab = state.tabs[Math.min(idx, state.tabs.length - 1)]
+    state.activeTabId = ''
+    await switchWorkspaceTab(nextTab.id)
+  }
+}
+
+/** 浏览器模式：导入照片或视频（自动校验照片/视频互斥）。 */
 export async function openFiles(files: File[]): Promise<void> {
   if (!files.length) return
+  const videos = files.filter(isVideoFile)
+  const photos = files.filter(f => !isVideoFile(f))
+  if (videos.length && photos.length) {
+    const msg = tx(
+      '不能在同一标签页同时导入照片和视频，请分标签页导入。',
+      'Cannot mix photos and videos in the same tab. Open a new tab (+) instead.',
+    )
+    state.status = msg
+    showToast(msg, 'warn', 3600)
+    return
+  }
+  if (videos.length) {
+    await openVideoFiles(videos)
+    return
+  }
+  if (state.mediaType === 'video') {
+    const msg = tx(
+      '当前标签页已导入视频，不能再导入照片。请点击上方「+」新建标签页后导入。',
+      'Videos are already loaded in this tab. Click "+" above to open a new tab for photos.',
+    )
+    state.status = msg
+    showToast(msg, 'warn', 3800)
+    return
+  }
   _stashParams()
   let last: api.OpenResult | null = null
   try {
-    for (const f of files) {
+    for (const f of photos) {
       const meta = await api.openUpload(f)
       originalBlobs.set(meta.id, f)
       last = meta
     }
   } catch (err) {
-    state.status = `打开失败：${err instanceof Error ? err.message : err}`
+    const msg = `打开失败：${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3600)
     if (last) _applyLoaded(last)
     return
   }
-  if (last) _applyLoaded(last, files.length > 1 ? `已导入 ${files.length} 张图像` : '')
+  if (last) _applyLoaded(last, photos.length > 1 ? `已导入 ${photos.length} 张图像` : '')
 }
 
 /** 兼容入口：单文件打开（自动化测试钩子同款）。 */
@@ -782,24 +1094,440 @@ export async function openFile(file: File): Promise<void> {
   return openFiles([file])
 }
 
-/** Electron 模式：按路径逐张入列（支持 RAW、多选）。 */
+/** Electron 模式：按路径逐张入列（自动校验照片/视频互斥）。 */
 export async function openPaths(paths: string[]): Promise<void> {
   if (!paths.length) return
+  const videos = paths.filter(isVideoName)
+  const photos = paths.filter(p => !isVideoName(p))
+  if (videos.length && photos.length) {
+    const msg = tx(
+      '不能在同一标签页同时导入照片和视频，请分标签页导入。',
+      'Cannot mix photos and videos in the same tab. Open a new tab (+) instead.',
+    )
+    state.status = msg
+    showToast(msg, 'warn', 3600)
+    return
+  }
+  if (videos.length) {
+    await openVideoPaths(videos)
+    return
+  }
+  if (state.mediaType === 'video') {
+    const msg = tx(
+      '当前标签页已导入视频，不能再导入照片。请点击上方「+」新建标签页后导入。',
+      'Videos are already loaded in this tab. Click "+" above to open a new tab for photos.',
+    )
+    state.status = msg
+    showToast(msg, 'warn', 3800)
+    return
+  }
   _stashParams()
   let last: api.OpenResult | null = null
   try {
-    for (const p of paths) last = await api.openPath(p)
+    for (const p of photos) last = await api.openPath(p)
   } catch (err) {
-    state.status = `打开失败：${err instanceof Error ? err.message : err}`
+    const msg = `打开失败：${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3600)
     if (last) _applyLoaded(last)
     return
   }
-  if (last) _applyLoaded(last, paths.length > 1 ? `已导入 ${paths.length} 张图像` : '')
+  if (last) _applyLoaded(last, photos.length > 1 ? `已导入 ${photos.length} 张图像` : '')
 }
 
 /** 兼容入口：单路径打开。 */
 export async function openByPath(path: string): Promise<void> {
   return openPaths([path])
+}
+
+// ------------------------------------------------------------ 视频导入 / 播放 / 截切 / 合并 / LUT 烧入
+function _applyVideoLoaded(v: VideoItem, list: VideoItem[], status = ''): void {
+  stopVideoPlay()
+  state.mediaType = 'video'
+  state.videoLibrary = list
+  state.currentVideoId = v.id
+  state.videoTime = v.current_time || 0
+  state.videoDuration = v.duration
+  state.videoFps = v.fps || 24
+  state.videoTrimStart = v.trim_start
+  state.videoTrimEnd = v.trim_end
+  state.width = v.width
+  state.height = v.height
+  state.serial = v.serial
+  state.currentImageId = null
+  state.library = []
+  state.dofActive = false
+  state.previewFrame?.bmp.close()
+  state.fullFrame?.bmp.close()
+  state.previewFrame = null
+  state.fullFrame = null
+  state.geomW = 0
+  state.geomH = 0
+  newestRid = -1
+  _resetEditState()
+  state.originalBmp = null
+  const restored = videoParams.get(v.id) ?? defaultAdjustments()
+  restored.masks = []
+  state.adjustments = restored
+  if (state.activeTab === 'mask') state.activeTab = 'light'
+  state.activeFilter = ''
+  state.loaded = true
+  state.status = status
+  _syncActiveTabBadge(v.name)
+  state.histogram = null
+  sendFull()
+}
+
+export async function openVideoFiles(files: File[]): Promise<void> {
+  if (!files.length) return
+  if (state.mediaType === 'photo') {
+    const msg = tx(
+      '当前标签页已导入照片，不能再导入视频。请点击上方「+」新建标签页后导入。',
+      'Photos are already loaded in this tab. Click "+" above to open a new tab for videos.',
+    )
+    state.status = msg
+    showToast(msg, 'warn', 3800)
+    return
+  }
+  if (state.mediaType === 'video' && state.currentVideoId !== null) {
+    videoParams.set(state.currentVideoId, JSON.parse(JSON.stringify(toRaw(state.adjustments))) as Adjustments)
+  }
+  state.videoBusy = true
+  state.status = tx('正在导入视频…', 'Importing video…')
+  let lastRes: Awaited<ReturnType<typeof api.openVideoUpload>> | null = null
+  try {
+    for (const f of files) {
+      lastRes = await api.openVideoUpload(f)
+    }
+  } catch (err) {
+    const msg = `${tx('视频导入失败：', 'Video import failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3800)
+    return
+  } finally {
+    state.videoBusy = false
+  }
+  if (lastRes) {
+    state.lutInfo = lastRes.lut
+    _applyVideoLoaded(
+      lastRes.video,
+      lastRes.videos,
+      files.length > 1
+        ? tx(`已导入 ${files.length} 段视频`, `Imported ${files.length} videos`)
+        : tx(`已导入视频：${lastRes.video.name}`, `Imported video: ${lastRes.video.name}`),
+    )
+  }
+}
+
+export async function openVideoPaths(paths: string[]): Promise<void> {
+  if (!paths.length) return
+  if (state.mediaType === 'photo') {
+    const msg = tx(
+      '当前标签页已导入照片，不能再导入视频。请点击上方「+」新建标签页后导入。',
+      'Photos are already loaded in this tab. Click "+" above to open a new tab for videos.',
+    )
+    state.status = msg
+    showToast(msg, 'warn', 3800)
+    return
+  }
+  if (state.mediaType === 'video' && state.currentVideoId !== null) {
+    videoParams.set(state.currentVideoId, JSON.parse(JSON.stringify(toRaw(state.adjustments))) as Adjustments)
+  }
+  state.videoBusy = true
+  state.status = tx('正在导入视频…', 'Importing video…')
+  let lastRes: Awaited<ReturnType<typeof api.openVideoPath>> | null = null
+  try {
+    for (const p of paths) {
+      lastRes = await api.openVideoPath(p)
+    }
+  } catch (err) {
+    const msg = `${tx('视频导入失败：', 'Video import failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3800)
+    return
+  } finally {
+    state.videoBusy = false
+  }
+  if (lastRes) {
+    state.lutInfo = lastRes.lut
+    _applyVideoLoaded(
+      lastRes.video,
+      lastRes.videos,
+      paths.length > 1
+        ? tx(`已导入 ${paths.length} 段视频`, `Imported ${paths.length} videos`)
+        : tx(`已导入视频：${lastRes.video.name}`, `Imported video: ${lastRes.video.name}`),
+    )
+  }
+}
+
+export async function selectVideo(id: number): Promise<void> {
+  if (id === state.currentVideoId) return
+  stopVideoPlay()
+  if (state.currentVideoId !== null) {
+    videoParams.set(state.currentVideoId, JSON.parse(JSON.stringify(toRaw(state.adjustments))) as Adjustments)
+  }
+  try {
+    const r = await api.selectVideoApi(id)
+    _applyVideoLoaded(r.video, r.videos)
+  } catch (err) {
+    state.status = `${tx('切换视频失败：', 'Failed to switch video: ')}${err instanceof Error ? err.message : err}`
+  }
+}
+
+export async function removeVideo(id: number): Promise<void> {
+  stopVideoPlay()
+  try {
+    const r = await api.removeVideoApi(id)
+    videoParams.delete(id)
+    state.videoLibrary = r.videos
+    if (!r.current) {
+      _resetToEmptyWorkspace()
+      _syncActiveTabBadge('')
+      state.status = tx('已清空全部视频', 'All videos removed')
+    } else if (r.current.id !== state.currentVideoId) {
+      _applyVideoLoaded(r.current, r.videos)
+    }
+  } catch (err) {
+    state.status = `${tx('删除视频失败：', 'Failed to remove video: ')}${err instanceof Error ? err.message : err}`
+  }
+}
+
+let seekInFlight = false
+let queuedSeekTime: number | null = null
+
+export async function seekVideo(timeSec: number, draft = false): Promise<void> {
+  if (state.mediaType !== 'video' || state.currentVideoId === null) return
+  const clamped = Math.max(0, Math.min(state.videoDuration, timeSec))
+  state.videoTime = clamped
+  if (seekInFlight) {
+    queuedSeekTime = clamped
+    return
+  }
+  seekInFlight = true
+  try {
+    const r = await api.seekVideoApi(clamped)
+    state.videoTime = r.time
+    state.serial = r.serial
+    if (draft) sendPreview()
+    else sendFull()
+  } catch { /* ignore */ } finally {
+    seekInFlight = false
+    if (queuedSeekTime !== null) {
+      const nxt = queuedSeekTime
+      queuedSeekTime = null
+      void seekVideo(nxt, draft)
+    }
+  }
+}
+
+let playTimer: ReturnType<typeof setTimeout> | null = null
+
+export function stopVideoPlay(): void {
+  state.videoPlaying = false
+  if (playTimer) {
+    clearTimeout(playTimer)
+    playTimer = null
+  }
+}
+
+export function toggleVideoPlay(): void {
+  if (state.mediaType !== 'video' || !state.loaded) return
+  if (state.videoPlaying) {
+    stopVideoPlay()
+    sendFull()
+    return
+  }
+  state.videoPlaying = true
+  const start = state.videoTrimStart
+  const end = state.videoTrimEnd > start + 0.05 ? state.videoTrimEnd : state.videoDuration
+  if (state.videoTime < start || state.videoTime >= end - 0.05) {
+    state.videoTime = start
+  }
+  const stepMs = 110
+  const tick = async () => {
+    if (!state.videoPlaying || state.mediaType !== 'video') return
+    const nextT = state.videoTime + stepMs / 1000
+    if (nextT >= end) {
+      state.videoTime = start
+      await seekVideo(start, true)
+    } else {
+      await seekVideo(nextT, true)
+    }
+    if (state.videoPlaying) {
+      playTimer = setTimeout(() => { void tick() }, stepMs)
+    }
+  }
+  void tick()
+}
+
+export async function updateVideoTrimMarkers(start: number, end: number): Promise<void> {
+  if (state.mediaType !== 'video' || state.currentVideoId === null) return
+  const s = Math.max(0, Math.min(start, Math.max(0, state.videoDuration - 0.05)))
+  const e = Math.max(s + 0.05, Math.min(end, state.videoDuration))
+  state.videoTrimStart = s
+  state.videoTrimEnd = e
+  try {
+    const r = await api.setVideoTrimApi(state.currentVideoId, s, e)
+    state.videoLibrary = r.videos
+  } catch { /* ignore */ }
+}
+
+export async function trimCurrentVideo(replace = false): Promise<void> {
+  if (state.mediaType !== 'video' || state.currentVideoId === null || state.videoBusy) return
+  stopVideoPlay()
+  state.videoBusy = true
+  state.status = tx('正在截切视频…', 'Trimming video…')
+  try {
+    const r = await api.trimVideoApi(
+      state.currentVideoId, state.videoTrimStart, state.videoTrimEnd, replace)
+    _applyVideoLoaded(
+      r.video,
+      r.videos,
+      tx(`已完成视频截切：${r.video.name}`, `Trimmed clip: ${r.video.name}`),
+    )
+    showToast(tx(`截切完成，已生成「${r.video.name}」`, `Trimmed: "${r.video.name}"`), 'info', 2800)
+  } catch (err) {
+    const msg = `${tx('截切失败：', 'Trim failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3600)
+  } finally {
+    state.videoBusy = false
+  }
+}
+
+export async function mergeSelectedVideos(ids: number[], name = ''): Promise<void> {
+  if (state.mediaType !== 'video' || ids.length < 2 || state.videoBusy) return
+  stopVideoPlay()
+  state.videoBusy = true
+  state.status = tx('正在合并多段视频…', 'Merging video clips…')
+  try {
+    const r = await api.mergeVideosApi(ids, name)
+    _applyVideoLoaded(
+      r.video,
+      r.videos,
+      tx(`已将 ${ids.length} 段视频合并为「${r.video.name}」`, `Merged ${ids.length} clips into "${r.video.name}"`),
+    )
+    showToast(tx(`合并完成：${r.video.name}`, `Merged: ${r.video.name}`), 'info', 3000)
+  } catch (err) {
+    const msg = `${tx('合并失败：', 'Merge failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3600)
+  } finally {
+    state.videoBusy = false
+  }
+}
+
+export async function uploadLutFile(file: File): Promise<void> {
+  try {
+    const r = await api.uploadLutApi(file)
+    state.lutInfo = r.lut
+    state.status = tx(`已加载 3D LUT：${r.lut.name}`, `Loaded 3D LUT: ${r.lut.name}`)
+    showToast(tx(`已加载 LUT「${r.lut.name}」(${r.lut.size}³)`, `Loaded LUT "${r.lut.name}" (${r.lut.size}³)`), 'info', 2600)
+    if (state.loaded) sendFull()
+  } catch (err) {
+    const msg = `${tx('LUT 导入失败：', 'LUT import failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3600)
+  }
+}
+
+export async function setLutEnabled(enabled: boolean): Promise<void> {
+  try {
+    const r = await api.configLutApi({ enabled })
+    state.lutInfo = r.lut
+    if (state.loaded) sendFull()
+  } catch { /* ignore */ }
+}
+
+export async function setLutStrength(strength: number, commit = false): Promise<void> {
+  if (state.lutInfo) state.lutInfo.strength = strength
+  try {
+    const r = await api.configLutApi({ strength })
+    state.lutInfo = r.lut
+    if (state.loaded) {
+      if (commit) sendFull()
+      else sendPreview()
+    }
+  } catch { /* ignore */ }
+}
+
+export async function clearLut(): Promise<void> {
+  try {
+    await api.clearLutApi()
+    state.lutInfo = null
+    state.status = tx('已移除外部 LUT', 'Removed external LUT')
+    if (state.loaded) sendFull()
+  } catch { /* ignore */ }
+}
+
+export async function downloadCubeLut(): Promise<void> {
+  if (!state.loaded) return
+  try {
+    const curName = state.mediaType === 'video'
+      ? (state.videoLibrary.find(v => v.id === state.currentVideoId)?.name || 'fernlens-grade')
+      : (state.library.find(i => i.id === state.currentImageId)?.name || 'fernlens-grade')
+    await api.exportLutCubeApi(toRaw(state.adjustments) as Adjustments, 33, curName)
+    state.status = tx(`已导出 3D LUT：${curName}.cube`, `Exported 3D LUT: ${curName}.cube`)
+  } catch (err) {
+    const msg = `${tx('导出 LUT 失败：', 'LUT export failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 3400)
+  }
+}
+
+export async function exportBurnedVideo(videoIds?: number[]): Promise<void> {
+  if (state.mediaType !== 'video' || !state.loaded || state.videoExporting) return
+  stopVideoPlay()
+  let outputPath = ''
+  const curClip = state.videoLibrary.find(v => v.id === state.currentVideoId)
+  const defaultName = `${curClip?.name || 'fernlens'}_lut.mp4`
+  if (api.native?.saveVideoDialog) {
+    const chosen = await api.native.saveVideoDialog(defaultName)
+    if (!chosen) return
+    outputPath = chosen
+  }
+
+  state.videoExporting = true
+  state.videoExportProgress = 0
+  state.status = tx('正在渲染并烧入 LUT 到视频…', 'Burning LUT & grading into video…')
+  try {
+    const job = await api.startVideoExportApi({
+      video_ids: videoIds,
+      adjustments: toRaw(state.adjustments) as Adjustments,
+      use_lut: true,
+      lut_strength: state.lutInfo?.enabled ? state.lutInfo.strength : 0,
+      output_path: outputPath,
+    })
+    let cur = job
+    while (cur.status === 'running') {
+      state.videoExportProgress = cur.progress
+      await new Promise(resolve => setTimeout(resolve, 350))
+      cur = await api.videoExportStatusApi(job.job_id)
+    }
+    if (cur.status === 'error') {
+      throw new Error(cur.error || '未知导出错误')
+    }
+    state.videoExportProgress = 100
+    if (outputPath) {
+      state.status = tx(`视频已导出并烧入 LUT：${cur.output_path}`, `Video exported with LUT burned in: ${cur.output_path}`)
+      showToast(tx('视频导出完成（已烧入 LUT 与调色）', 'Video exported with LUT burned in'), 'info', 3400)
+    } else {
+      const a = document.createElement('a')
+      a.href = api.videoExportDownloadUrl(job.job_id)
+      a.download = cur.filename || defaultName
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      state.status = tx(`视频已导出下载：${cur.filename}`, `Downloaded graded video: ${cur.filename}`)
+      showToast(tx('视频渲染完成，已开始下载', 'Video rendered & download started'), 'info', 3400)
+    }
+  } catch (err) {
+    const msg = `${tx('视频导出失败：', 'Video export failed: ')}${err instanceof Error ? err.message : err}`
+    state.status = msg
+    showToast(msg, 'error', 4000)
+  } finally {
+    state.videoExporting = false
+  }
 }
 
 /** 切换当前图：暂存当前参数 -> 服务端切文档 -> 载入目标参数并全图渲染。 */
@@ -826,6 +1554,7 @@ export async function removeImage(id: number): Promise<void> {
     state.library = r.images
     const cur = r.images.find(i => i.current)
     if (!cur) {                                  // 图库清空
+      state.mediaType = 'none'
       state.currentImageId = null
       state.loaded = false
       state.adjustments = defaultAdjustments()
@@ -842,6 +1571,7 @@ export async function removeImage(id: number): Promise<void> {
       state.historyIndex = -1
       newestRid = -1
       _resetEditState()
+      _syncActiveTabBadge('')
       state.status = '图库已清空'
     } else if (cur.id !== state.currentImageId) {
       _applyLoaded(cur)
@@ -1188,19 +1918,41 @@ export async function autoAI(): Promise<void> {
 }
 
 // ------------------------------------------------------------ 取色器（对照旧 PickerPanel 交互）
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+export function showToast(msg: string, kind: 'info' | 'warn' | 'error' = 'info', ms = 3200): void {
+  state.toastMessage = msg
+  state.toastKind = kind
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    state.toastMessage = ''
+    toastTimer = null
+  }, ms)
+}
+
+export function clearToast(): void {
+  state.toastMessage = ''
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+}
+
 export function armNewPick(): void {
   if (!state.loaded) return
+  state.pickWarning = ''
   state.pickTarget = 'new'
 }
 
 export function armRepick(index: number): void {
   if (!state.loaded) return
+  state.pickWarning = ''
   state.pickTarget = index
   state.pickSelected = index
 }
 
 export function cancelPick(): void {
   state.pickTarget = null
+  state.pickWarning = ''
 }
 
 /** 新建预设色相取色点（无需图像取色）。 */
@@ -1223,12 +1975,24 @@ export function deletePicker(index: number): void {
   notifyCommitted()
 }
 
-/** 视口单击取色：全图像素坐标 -> /api/pick -> 新建或更新取色点。 */
+/** 视口单击取色：全图像素坐标 -> /api/pick -> 校验纯黑/纯白后新建或更新取色点。 */
 export async function imagePicked(x: number, y: number): Promise<void> {
   if (!state.loaded || state.pickTarget === null) return
   const patch = Math.max(3, Math.round(state.height * 0.01))   // 对照旧 _on_image_picked
   try {
     const r = await api.pickAt(Math.round(x), Math.round(y), patch)
+    const isBlack = r.invalid_reason === 'black' || Math.max(r.r, r.g, r.b) <= 0.04
+    const isWhite = r.invalid_reason === 'white' || Math.min(r.r, r.g, r.b) >= 0.96
+    if (r.valid === false || isBlack || isWhite) {
+      const msg = isBlack
+        ? tx('选取区域无效：纯黑区域无法进行颜色修饰', 'Invalid selection: pure black areas cannot be color-adjusted')
+        : tx('选取区域无效：纯白区域无法进行颜色修饰', 'Invalid selection: pure white areas cannot be color-adjusted')
+      state.pickWarning = msg
+      state.status = msg
+      showToast(msg, 'warn', 3400)
+      return
+    }
+    state.pickWarning = ''
     const color: [number, number, number] = [r.r, r.g, r.b]
     const list = targetAdj().pickers
     if (state.pickTarget === 'new') {
@@ -1248,7 +2012,7 @@ export async function imagePicked(x: number, y: number): Promise<void> {
   }
 }
 
-export type EditorTab = 'light' | 'color' | 'mask' | 'effects' | 'filter' | 'stamp' | 'history'
+export type EditorTab = 'light' | 'color' | 'mask' | 'denoise' | 'effects' | 'filter' | 'stamp' | 'history'
 
 // ------------------------------------------------------------ 蒙版（对照旧 ui_window 蒙版面板语义 + 复合蒙版增减）
 const MASK_KIND_NAMES: Record<MaskKind, string> = {
@@ -1258,6 +2022,10 @@ const MASK_KIND_NAMES: Record<MaskKind, string> = {
 let polyBackupPoints: [number, number][] | null = null
 
 export function setActiveTab(next: EditorTab): void {
+  if (state.mediaType === 'video' && next === 'mask') {
+    showToast(tx('视频编辑时蒙版不可用', 'Masks are disabled in video mode'), 'warn', 2600)
+    return
+  }
   if (state.polyDrawing && next !== 'mask') {
     finishOrDiscardPendingPolygon()
   }
@@ -1317,7 +2085,7 @@ export const AI_TARGET_NAMES: Record<AiMaskTarget, string> = {
 /** AI 识别蒙版（LR 式「选择主体/人物/背景/天空/景深」）。
  *  只走本地像素级引擎（SAM2 + U²-Net + Depth Anything V2）：图像不出本机、免费，不消耗 API。 */
 export async function addAiMask(target: AiMaskTarget): Promise<void> {
-  if (!state.loaded || state.aiBusy) return
+  if (!state.loaded || state.aiBusy || state.mediaType === 'video') return
   const isDepth = target === 'depth_near' || target === 'depth_far'
   const ready = isDepth
     ? !!(state.localAI?.models?.depth_anything_v2?.ready || state.localAI?.ready)
@@ -1724,7 +2492,7 @@ function finishOrDiscardPendingPolygon(): void {
 }
 
 export function addMask(kind: MaskKind): void {
-  if (!state.loaded) return
+  if (!state.loaded || state.mediaType === 'video') return
   finishOrDiscardPendingPolygon()
   const m = defaultMask(kind, `${MASK_KIND_NAMES[kind]} ${state.adjustments.masks.length + 1}`)
   state.adjustments.masks.push(m)

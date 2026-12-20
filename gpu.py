@@ -190,6 +190,221 @@ __kernel void process_frame(
     uchar3 o = (uchar3)(srgb_lut[ir], srgb_lut[ig], srgb_lut[ib]);
     vstore3(o, i, dst);
 }
+
+// ======================================================================
+// 降噪 / 降噪-杂色 / 增加噪点 GPU 内核（感知域 YCrCb 双边滤波 + 确定性黑白颗粒）
+// ======================================================================
+inline float lin_to_gamma_1(float x) {
+    float v = max(x, 0.0f);
+    if (v <= 0.0031308f) return v * 12.92f;
+    return 1.055f * pow(v, 1.0f / 2.4f) - 0.055f;
+}
+
+inline float gamma_to_lin_1(float x) {
+    float v = clamp(x, 0.0f, 1.0f);
+    if (v <= 0.04045f) return v * (1.0f / 12.92f);
+    return pow((v + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+
+inline float3 rgb_to_ycc_g(float3 rgb) {
+    float y  = 0.299f * rgb.x + 0.587f * rgb.y + 0.114f * rgb.z;
+    float cr = (rgb.x - y) * 0.713f + 0.5f;
+    float cb = (rgb.z - y) * 0.564f + 0.5f;
+    return (float3)(y, cr, cb);
+}
+
+inline float3 ycc_to_rgb_g(float3 ycc) {
+    float y = ycc.x;
+    float cr = ycc.y - 0.5f;
+    float cb = ycc.z - 0.5f;
+    float r = y + 1.403f * cr;
+    float g = y - 0.714f * cr - 0.344f * cb;
+    float b = y + 1.773f * cb;
+    return (float3)(r, g, b);
+}
+
+inline float hash_u01(uint n) {
+    n = (n ^ 61u) ^ (n >> 16u);
+    n *= 9u;
+    n = n ^ (n >> 4u);
+    n *= 0x27d4eb2du;
+    n = n ^ (n >> 15u);
+    return (float)(n & 0x00ffffffu) * (1.0f / 16777216.0f);
+}
+
+// 确定性黑白颗粒（Irwin-Hall 近似高斯，零均值，与 CPU 完全同公式）
+inline float grain_sample(int x, int y) {
+    uint seed = (uint)(y * 374761393 + x * 668265263);
+    float u1 = hash_u01(seed ^ 0x9e3779b9u);
+    float u2 = hash_u01(seed ^ 0x85ebca6bu);
+    float u3 = hash_u01(seed ^ 0xc2b2ae35u);
+    return (u1 + u2 + u3 - 1.5f) * 1.1547005f;
+}
+
+__kernel void rgb_to_ycc_frame(
+    __global const float *src,
+    __global float *dst_ycc,
+    const int w,
+    const int h)
+{
+    int i = get_global_id(0);
+    if (i >= w * h) return;
+    float3 lin = vload3(i, src);
+    float3 g = (float3)(lin_to_gamma_1(lin.x), lin_to_gamma_1(lin.y), lin_to_gamma_1(lin.z));
+    vstore3(rgb_to_ycc_g(g), i, dst_ycc);
+}
+
+// 黑白/亮度降噪：仅对 Y 通道做双边滤波，保留 Cr/Cb 不动
+__kernel void denoise_luma_kernel(
+    __global const float *src_ycc,
+    __global float *dst_ycc,
+    const int w,
+    const int h,
+    const int radius,
+    const float inv_2ss,
+    const float inv_2sr)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= w || y >= h) return;
+    int idx = y * w + x;
+    float3 center = vload3(idx, src_ycc);
+    float cy = center.x;
+    float acc = 0.0f;
+    float wsum = 0.0f;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int ny = clamp(y + dy, 0, h - 1);
+        float dy2 = (float)(dy * dy);
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int nx = clamp(x + dx, 0, w - 1);
+            float ny_val = src_ycc[(ny * w + nx) * 3];
+            float diff = ny_val - cy;
+            float wt = exp(-((float)(dx * dx) + dy2) * inv_2ss - diff * diff * inv_2sr);
+            acc += ny_val * wt;
+            wsum += wt;
+        }
+    }
+    float out_y = wsum > 1e-6f ? (acc / wsum) : cy;
+    vstore3((float3)(out_y, center.y, center.z), idx, dst_ycc);
+}
+
+// 亮度细节回注：保留强结构边缘，同时压制平坦区黑白噪点
+__kernel void denoise_luma_blend(
+    __global const float *orig_ycc,
+    __global float *den_ycc,
+    const int w,
+    const int h,
+    const float base_gain,
+    const float max_gain,
+    const float thresh)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= w || y >= h) return;
+    int idx = y * w + x;
+    float3 orig = vload3(idx, orig_ycc);
+    float3 den  = vload3(idx, den_ycc);
+    // 3x3 均值检测同号高频（结构 vs 零均值噪声）
+    float dsum = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int ny = clamp(y + dy, 0, h - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nx = clamp(x + dx, 0, w - 1);
+            int ni = (ny * w + nx) * 3;
+            dsum += orig_ycc[ni] - den_ycc[ni];
+        }
+    }
+    float struct_mag = fabs(dsum * (1.0f / 25.0f));
+    float t = sstep(thresh, thresh * 3.5f, struct_mag);
+    float k = base_gain + (max_gain - base_gain) * t;
+    float y_out = den.x + (orig.x - den.x) * k;
+    vstore3((float3)(y_out, den.y, den.z), idx, den_ycc);
+}
+
+// 降噪-杂色：仅对 Cr/Cb 色度通道做联合双边滤波，保留 Y 通道细节完全不变
+__kernel void denoise_chroma_kernel(
+    __global const float *src_ycc,
+    __global float *dst_ycc,
+    const int w,
+    const int h,
+    const int radius,
+    const float inv_2ss,
+    const float inv_2sc,
+    const float inv_2sy)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= w || y >= h) return;
+    int idx = y * w + x;
+    float3 center = vload3(idx, src_ycc);
+    float acc_cr = 0.0f;
+    float acc_cb = 0.0f;
+    float wsum = 0.0f;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int ny = clamp(y + dy, 0, h - 1);
+        float dy2 = (float)(dy * dy);
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int nx = clamp(x + dx, 0, w - 1);
+            float3 nb = vload3(ny * w + nx, src_ycc);
+            float dy_l = nb.x - center.x;
+            float dcr  = nb.y - center.y;
+            float dcb  = nb.z - center.z;
+            float dist_s = (float)(dx * dx) + dy2;
+            float wt = exp(-dist_s * inv_2ss - (dcr * dcr + dcb * dcb) * inv_2sc - dy_l * dy_l * inv_2sy);
+            acc_cr += nb.y * wt;
+            acc_cb += nb.z * wt;
+            wsum += wt;
+        }
+    }
+    float out_cr = wsum > 1e-6f ? (acc_cr / wsum) : center.y;
+    float out_cb = wsum > 1e-6f ? (acc_cb / wsum) : center.z;
+    vstore3((float3)(center.x, out_cr, out_cb), idx, dst_ycc);
+}
+
+// YCrCb 感知域 -> 线性光 RGB，同时可选叠加确定性黑白颗粒
+__kernel void ycc_to_rgb_frame(
+    __global const float *src_ycc,
+    __global float *dst_lin,
+    const int w,
+    const int h,
+    const float grain_amp)
+{
+    int i = get_global_id(0);
+    if (i >= w * h) return;
+    float3 g = ycc_to_rgb_g(vload3(i, src_ycc));
+    if (grain_amp > 0.0f) {
+        int y = i / w;
+        int x = i - y * w;
+        float lum = clamp(0.299f * g.x + 0.587f * g.y + 0.114f * g.z, 0.0f, 1.0f);
+        float env = 0.35f + 0.65f * (4.0f * lum * (1.0f - lum));
+        float delta = grain_sample(x, y) * grain_amp * env;
+        g += (float3)(delta, delta, delta);
+    }
+    float3 lin = (float3)(gamma_to_lin_1(g.x), gamma_to_lin_1(g.y), gamma_to_lin_1(g.z));
+    vstore3(lin, i, dst_lin);
+}
+
+// 单独增加黑白噪点（无降噪时的单次内核快速路径）
+__kernel void add_grain_frame(
+    __global const float *src_lin,
+    __global float *dst_lin,
+    const int w,
+    const int h,
+    const float grain_amp)
+{
+    int i = get_global_id(0);
+    if (i >= w * h) return;
+    float3 lin = vload3(i, src_lin);
+    float3 g = (float3)(lin_to_gamma_1(lin.x), lin_to_gamma_1(lin.y), lin_to_gamma_1(lin.z));
+    int y = i / w;
+    int x = i - y * w;
+    float lum = clamp(0.299f * g.x + 0.587f * g.y + 0.114f * g.z, 0.0f, 1.0f);
+    float env = 0.35f + 0.65f * (4.0f * lum * (1.0f - lum));
+    float delta = grain_sample(x, y) * grain_amp * env;
+    g += (float3)(delta, delta, delta);
+    float3 out = (float3)(gamma_to_lin_1(g.x), gamma_to_lin_1(g.y), gamma_to_lin_1(g.z));
+    vstore3(out, i, dst_lin);
+}
 """
 
 
@@ -217,8 +432,15 @@ def _init():
                 "queue": cl.CommandQueue(ctx),
                 "k_process": cl.Kernel(prog, "process_frame"),
                 "k_basic": cl.Kernel(prog, "basic_frame"),
+                "k_rgb_to_ycc": cl.Kernel(prog, "rgb_to_ycc_frame"),
+                "k_denoise_luma": cl.Kernel(prog, "denoise_luma_kernel"),
+                "k_denoise_luma_blend": cl.Kernel(prog, "denoise_luma_blend"),
+                "k_denoise_chroma": cl.Kernel(prog, "denoise_chroma_kernel"),
+                "k_ycc_to_rgb": cl.Kernel(prog, "ycc_to_rgb_frame"),
+                "k_add_grain": cl.Kernel(prog, "add_grain_frame"),
                 "bufs": {},      # npix -> 缓冲区组（保留少量，预览/全图来回切换不抖动）
                 "bufs_f32": {},
+                "bufs_noise": {},
                 "desc": f"{dev.name.strip()} ({plat_name})",
             }
             print(f"[FernLens] GPU 加速已启用：{_state['desc']}", flush=True)
@@ -401,4 +623,125 @@ def _run_basic(st, params, lin: np.ndarray) -> np.ndarray:
         q, ((npix + 255) // 256 * 256,), (256,),
         b_src, b_dst, np.int32(w), np.int32(h), *_basic_scalars(params))
     cl.enqueue_copy(q, out, b_dst, is_blocking=True)
+    return out
+
+
+def process_noise_linear(
+    lin: np.ndarray,
+    denoise: float = 0.0,
+    denoise_color: float = 0.0,
+    grain: float = 0.0,
+) -> np.ndarray | None:
+    """在 OpenCL GPU 上执行：黑白降噪(denoise) -> 降噪-杂色(denoise_color) -> 增加黑白噪点(grain)。
+
+    输入输出均为 float32 线性光 RGB (H,W,3)。不可用或失败时返回 None，由 core 回退 CPU。
+    """
+    if not (denoise or denoise_color or grain):
+        return lin
+    st = _init()
+    if st is False:
+        return None
+    try:
+        with _lock:
+            return _run_noise(st, lin, float(denoise), float(denoise_color), float(grain))
+    except Exception:
+        global _fail_logged
+        if not _fail_logged:
+            _fail_logged = True
+            traceback.print_exc()
+            print("[FernLens] GPU 降噪/噪点处理失败，本次已回退 CPU", flush=True)
+        return None
+
+
+def _run_noise(
+    st,
+    lin: np.ndarray,
+    denoise: float,
+    denoise_color: float,
+    grain: float,
+) -> np.ndarray:
+    import pyopencl as cl
+    h, w = lin.shape[:2]
+    npix = h * w
+    src = np.ascontiguousarray(lin, dtype=np.float32)
+    mf = cl.mem_flags
+    ctx = st["ctx"]
+    q = st["queue"]
+    g1d = ((npix + 255) // 256 * 256,)
+    l1d = (256,)
+    g2d = ((w + 15) // 16 * 16, (h + 15) // 16 * 16)
+    l2d = (16, 16)
+
+    grain_amp = np.float32(np.clip(grain / 100.0, 0.0, 1.0) * 0.14)
+
+    # 快速路径：仅增加黑白噪点，无需 YCrCb 双边滤波
+    if denoise <= 0.0 and denoise_color <= 0.0 and grain > 0.0:
+        b_src, b_dst = _get_bufs(
+            st["bufs_f32"], npix,
+            lambda: (
+                cl.Buffer(ctx, mf.READ_ONLY, size=src.nbytes),
+                cl.Buffer(ctx, mf.WRITE_ONLY, size=src.nbytes),
+            ),
+        )
+        out = np.empty((h, w, 3), np.float32)
+        cl.enqueue_copy(q, b_src, src)
+        st["k_add_grain"](q, g1d, l1d, b_src, b_dst, np.int32(w), np.int32(h), grain_amp)
+        cl.enqueue_copy(q, out, b_dst, is_blocking=True)
+        return out
+
+    b_in, b_ycc0, b_ping, b_pong = _get_bufs(
+        st["bufs_noise"], npix,
+        lambda: (
+            cl.Buffer(ctx, mf.READ_WRITE, size=src.nbytes),
+            cl.Buffer(ctx, mf.READ_WRITE, size=src.nbytes),
+            cl.Buffer(ctx, mf.READ_WRITE, size=src.nbytes),
+            cl.Buffer(ctx, mf.READ_WRITE, size=src.nbytes),
+        ),
+    )
+
+    cl.enqueue_copy(q, b_in, src)
+    st["k_rgb_to_ycc"](q, g1d, l1d, b_in, b_ycc0, np.int32(w), np.int32(h))
+    cur = b_ycc0
+    alt = b_ping
+
+    # 1. 黑白/亮度降噪（Y 通道双边 + 结构细节回注）
+    if denoise > 0.0:
+        a = float(np.clip(denoise / 100.0, 0.0, 1.0))
+        sigma_space = 2.0 + 3.0 * a
+        sigma_y = 0.02 + 0.045 * a
+        radius = int(min(6, max(2, round(sigma_space * 1.5))))
+        inv_2ss = np.float32(0.5 / (sigma_space * sigma_space))
+        inv_2sr = np.float32(0.5 / (sigma_y * sigma_y))
+        # 两遍轻滤（在 GPU 上高效并行且保持中低对比纹理）
+        st["k_denoise_luma"](q, g2d, l2d, b_ycc0, b_ping,
+                             np.int32(w), np.int32(h), np.int32(radius), inv_2ss, inv_2sr)
+        st["k_denoise_luma"](q, g2d, l2d, b_ping, b_pong,
+                             np.int32(w), np.int32(h), np.int32(radius), inv_2ss, inv_2sr)
+        base_gain = np.float32(1.0 - 0.88 * a)
+        max_gain = np.float32(max(0.32, float(base_gain)))
+        thresh = np.float32(0.008 + 0.012 * a)
+        st["k_denoise_luma_blend"](q, g2d, l2d, b_ycc0, b_pong,
+                                   np.int32(w), np.int32(h), base_gain, max_gain, thresh)
+        cur = b_pong
+        alt = b_ping
+
+    # 2. 降噪-杂色（仅滤 Cr/Cb 色度通道，保留 Y 通道清晰度）
+    if denoise_color > 0.0:
+        ac = float(np.clip(denoise_color / 100.0, 0.0, 1.0))
+        sigma_space_c = 2.2 + 4.0 * ac
+        sigma_c = 0.05 + 0.28 * ac
+        sigma_yg = 0.14 + 0.18 * ac
+        radius_c = int(min(8, max(2, round(sigma_space_c * 1.6))))
+        inv_2ss_c = np.float32(0.5 / (sigma_space_c * sigma_space_c))
+        inv_2sc = np.float32(0.5 / (sigma_c * sigma_c))
+        inv_2sy = np.float32(0.5 / (sigma_yg * sigma_yg))
+        st["k_denoise_chroma"](q, g2d, l2d, cur, alt,
+                               np.int32(w), np.int32(h), np.int32(radius_c),
+                               inv_2ss_c, inv_2sc, inv_2sy)
+        cur, alt = alt, cur
+
+    # 3. 转回线性光 + 可选黑白颗粒
+    out = np.empty((h, w, 3), np.float32)
+    st["k_ycc_to_rgb"](q, g1d, l1d, cur, b_in, np.int32(w), np.int32(h), grain_amp)
+    cl.enqueue_copy(q, out, b_in, is_blocking=True)
     return out

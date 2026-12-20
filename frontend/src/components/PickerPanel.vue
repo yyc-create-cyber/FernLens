@@ -48,6 +48,7 @@ const hint = computed(() => {
       <Icon name="plus" :size="12" /> {{ store.pickTarget === 'new' ? t('picker.samplingBtn') : t('picker.sampleBtn') }}
     </button>
     <div v-if="hint" class="hint">{{ hint }}</div>
+    <div v-if="store.pickWarning" class="warn-banner">{{ store.pickWarning }}</div>
 
     <div class="presets">
       <button
@@ -105,7 +106,7 @@ const hint = computed(() => {
     </div>
 
     <p v-if="pickers.length" class="tip">
-      单击色块选中，<span class="kbd">Delete</span> 删除选中取色点。
+      {{ tx('单击色块选中，Delete 删除选中取色点。纯黑与纯白区域不参与取色修饰。', 'Click swatch to select, Delete to remove. Pure black & pure white areas are excluded.') }}
     </p>
   </div>
 </template>
@@ -133,6 +134,15 @@ const hint = computed(() => {
   box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 .hint { font-size: 10.5px; color: var(--accent-text); }
+.warn-banner {
+  padding: 6px 9px;
+  border-radius: var(--r-1);
+  background: rgba(245, 158, 11, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.42);
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.45;
+}
 .presets {
   display: grid;
   grid-template-columns: repeat(8, 1fr);

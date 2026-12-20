@@ -1,17 +1,23 @@
 <script setup lang="ts">
-/** macOS 风格顶栏菜单：仅包含「应用 / 文件 / 视图 / 图片调整 / AI功能」五组菜单。
+/** macOS 风格顶栏菜单：包含「应用 / 文件 / 视图 / 图片调整 / AI功能」五组菜单。
  *  支持点击展开、展开状态下悬停无缝切换菜单、二级子菜单与 Esc/外部点击关闭。 */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import Icon from '@/components/Icon'
 import { lang, setLang, t, tx } from '@/lib/i18n'
-import { applyTheme, themeId } from '@/lib/theme'
+import {
+  THEME_LIST, themeFamily, currentThemeMeta, effectiveMode,
+  supportsModeSwitch, isGlassTheme, setThemeFamily, setThemeMode,
+} from '@/lib/theme'
 import { openExternalUrl } from '@/api/client'
 import {
   useEditor, aiConfigured, openAiChat, openAiSettings, openAiStudio,
-  openSidebarSection, setEnhancedGlass, toggleBlackwhite, triggerZoom,
+  openPrefs, openSidebarSection, setEnhancedGlass, toggleBlackwhite,
+  triggerZoom, createWorkspaceTab, exportBurnedVideo,
 } from '@/stores/editor'
 
 const emit = defineEmits<{
   open: []
+  openVideo: []
   save: []
   saveAs: [format: 'png' | 'jpg' | 'webp']
 }>()
@@ -24,7 +30,8 @@ const openMenu = ref<MenuKey | null>(null)
 const openSub = ref<string | null>(null)
 
 const blackwhite = computed(() => store.adjustments.blackwhite > 0)
-const isGlassTheme = computed(() => themeId.value === 'light' || themeId.value === 'dark')
+const isVideo = computed(() => store.mediaType === 'video')
+const isPhoto = computed(() => store.mediaType === 'photo')
 
 function toggleMenu(key: MenuKey): void {
   if (openMenu.value === key) {
@@ -124,6 +131,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <button type="button" class="menu-item" @click="runAndClose(() => openPrefs())">
+          <span class="mi-check" />
+          <span class="mi-label">{{ tx('外观与偏好设置…', 'Appearance & Preferences…') }}</span>
+        </button>
+
         <div class="menu-sep" />
 
         <button type="button" class="menu-item" @click="openGithub">
@@ -147,10 +159,10 @@ onBeforeUnmount(() => {
       </button>
 
       <div v-if="openMenu === 'file'" class="menu-popup" role="menu">
-        <button type="button" class="menu-item" @click="runAndClose(() => emit('open'))">
+        <button type="button" class="menu-item" @click="runAndClose(() => void createWorkspaceTab())">
           <span class="mi-check" />
-          <span class="mi-label">{{ tx('打开…', 'Open…') }}</span>
-          <span class="mi-kbd">Ctrl+O</span>
+          <span class="mi-label">{{ tx('新建标签页', 'New Tab') }}</span>
+          <span class="mi-kbd">Ctrl+T</span>
         </button>
 
         <div class="menu-sep" />
@@ -158,39 +170,77 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="menu-item"
-          :disabled="!store.loaded"
-          @click="runAndClose(() => emit('save'))"
+          :disabled="isVideo"
+          :title="isVideo ? tx('当前标签页已导入视频，请新建标签页后再导入照片', 'Tab has videos; open a new tab for photos') : ''"
+          @click="runAndClose(() => emit('open'))"
         >
           <span class="mi-check" />
-          <span class="mi-label">{{ tx('保存', 'Save') }}</span>
-          <span class="mi-kbd">Ctrl+S</span>
+          <span class="mi-label">{{ tx('导入照片…', 'Import Photos…') }}</span>
+          <span class="mi-kbd">Ctrl+O</span>
         </button>
 
-        <div
-          class="menu-item has-sub"
-          :class="{ disabled: !store.loaded }"
-          @mouseenter="store.loaded && (openSub = 'file-saveas')"
-          @click.stop="store.loaded && (openSub = openSub === 'file-saveas' ? null : 'file-saveas')"
+        <button
+          type="button"
+          class="menu-item"
+          :disabled="isPhoto"
+          :title="isPhoto ? tx('当前标签页已导入照片，请新建标签页后再导入视频', 'Tab has photos; open a new tab for videos') : ''"
+          @click="runAndClose(() => emit('openVideo'))"
         >
           <span class="mi-check" />
-          <span class="mi-label">{{ tx('另存为', 'Save As') }}</span>
-          <span class="mi-arrow">›</span>
+          <span class="mi-label">{{ tx('导入视频…', 'Import Video…') }}</span>
+        </button>
 
-          <div v-if="store.loaded && openSub === 'file-saveas'" class="menu-subpopup" role="menu">
-            <button type="button" class="menu-item" @click="runAndClose(() => emit('saveAs', 'png'))">
-              <span class="mi-check" />
-              <span class="mi-label">{{ tx('PNG（无损）', 'PNG (Lossless)') }}</span>
-            </button>
-            <button type="button" class="menu-item" @click="runAndClose(() => emit('saveAs', 'jpg'))">
-              <span class="mi-check" />
-              <span class="mi-label">{{ tx('JPEG（质量 95）', 'JPEG (95%)') }}</span>
-            </button>
-            <button type="button" class="menu-item" @click="runAndClose(() => emit('saveAs', 'webp'))">
-              <span class="mi-check" />
-              <span class="mi-label">WebP</span>
-            </button>
+        <div class="menu-sep" />
+
+        <template v-if="isVideo">
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!store.loaded || store.videoExporting"
+            @click="runAndClose(() => void exportBurnedVideo())"
+          >
+            <span class="mi-check" />
+            <span class="mi-label">{{ tx('烧入 LUT 并导出视频…', 'Burn LUT & Export Video…') }}</span>
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!store.loaded"
+            @click="runAndClose(() => emit('save'))"
+          >
+            <span class="mi-check" />
+            <span class="mi-label">{{ tx('保存', 'Save') }}</span>
+            <span class="mi-kbd">Ctrl+S</span>
+          </button>
+
+          <div
+            class="menu-item has-sub"
+            :class="{ disabled: !store.loaded }"
+            @mouseenter="store.loaded && (openSub = 'file-saveas')"
+            @click.stop="store.loaded && (openSub = openSub === 'file-saveas' ? null : 'file-saveas')"
+          >
+            <span class="mi-check" />
+            <span class="mi-label">{{ tx('另存为', 'Save As') }}</span>
+            <span class="mi-arrow">›</span>
+
+            <div v-if="store.loaded && openSub === 'file-saveas'" class="menu-subpopup" role="menu">
+              <button type="button" class="menu-item" @click="runAndClose(() => emit('saveAs', 'png'))">
+                <span class="mi-check" />
+                <span class="mi-label">{{ tx('PNG（无损）', 'PNG (Lossless)') }}</span>
+              </button>
+              <button type="button" class="menu-item" @click="runAndClose(() => emit('saveAs', 'jpg'))">
+                <span class="mi-check" />
+                <span class="mi-label">{{ tx('JPEG（质量 95）', 'JPEG (95%)') }}</span>
+              </button>
+              <button type="button" class="menu-item" @click="runAndClose(() => emit('saveAs', 'webp'))">
+                <span class="mi-check" />
+                <span class="mi-label">WebP</span>
+              </button>
+            </div>
           </div>
-        </div>
+        </template>
       </div>
     </div>
 
@@ -214,22 +264,59 @@ onBeforeUnmount(() => {
         >
           <span class="mi-check" />
           <span class="mi-label">{{ tx('应用外观', 'Appearance') }}</span>
-          <span class="mi-sub-val">{{ t(`prefs.theme.${themeId}.name` as any) }}</span>
+          <span class="mi-sub-val">{{ currentThemeMeta.name }}</span>
           <span class="mi-arrow">›</span>
 
-          <div v-if="openSub === 'view-theme'" class="menu-subpopup" role="menu">
-            <button type="button" class="menu-item" @click="runAndClose(() => applyTheme('light'))">
-              <span class="mi-check">{{ themeId === 'light' ? '✓' : '' }}</span>
-              <span class="mi-label">{{ t('prefs.theme.light.name') }}</span>
+          <!-- 主题弹窗：包含全部 7 款外观 + 底部深浅色调节入口（不支持的主题显示为灰色） -->
+          <div v-if="openSub === 'view-theme'" class="menu-subpopup theme-popup" role="menu" @click.stop>
+            <button
+              v-for="item in THEME_LIST"
+              :key="item.family"
+              type="button"
+              class="menu-item"
+              @click="setThemeFamily(item.family)"
+            >
+              <span class="mi-check">{{ themeFamily === item.family ? '✓' : '' }}</span>
+              <span class="mi-label">{{ item.name }}</span>
+              <span v-if="item.supportsModes" class="mi-sub-val">D/L</span>
             </button>
-            <button type="button" class="menu-item" @click="runAndClose(() => applyTheme('dark'))">
-              <span class="mi-check">{{ themeId === 'dark' ? '✓' : '' }}</span>
-              <span class="mi-label">{{ t('prefs.theme.dark.name') }}</span>
+
+            <div class="menu-sep" />
+
+            <button type="button" class="menu-item" @click="runAndClose(() => openPrefs())">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('主题预览窗口…', 'Theme Preview Modal…') }}</span>
             </button>
-            <button type="button" class="menu-item" @click="runAndClose(() => applyTheme('art'))">
-              <span class="mi-check">{{ themeId === 'art' ? '✓' : '' }}</span>
-              <span class="mi-label">{{ t('prefs.theme.art.name') }}</span>
-            </button>
+
+            <div class="menu-sep" />
+
+            <!-- 底部深浅色调节入口 -->
+            <div
+              class="theme-mode-bar"
+              :class="{ disabled: !supportsModeSwitch }"
+              :title="supportsModeSwitch ? tx('切换深色/浅色模式', 'Switch Dark / Light mode') : tx('当前主题不支持深浅色切换', 'Not supported by current theme')"
+            >
+              <button
+                type="button"
+                class="tm-btn"
+                :class="{ on: supportsModeSwitch && effectiveMode === 'dark' }"
+                :disabled="!supportsModeSwitch"
+                @click="setThemeMode('dark')"
+              >
+                <Icon name="moon" :size="11" />
+                <span>{{ tx('深色', 'Dark') }}</span>
+              </button>
+              <button
+                type="button"
+                class="tm-btn"
+                :class="{ on: supportsModeSwitch && effectiveMode === 'light' }"
+                :disabled="!supportsModeSwitch"
+                @click="setThemeMode('light')"
+              >
+                <Icon name="sun" :size="11" />
+                <span>{{ tx('浅色', 'Light') }}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -287,7 +374,7 @@ onBeforeUnmount(() => {
           type="button"
           class="menu-item"
           :disabled="!isGlassTheme"
-          :title="tx('图片放大且为深/浅色玻璃外观时，在侧栏后方显示高斯虚化处理过的被盖住图片部分', 'Show Gaussian-blurred photo area under sidebar when zoomed in (Light/Dark Glass themes)')"
+          :title="tx('图片放大且为毛玻璃外观时，在侧栏后方显示高斯虚化处理过的被盖住图片部分', 'Show Gaussian-blurred photo area under sidebar when zoomed in (Glass themes)')"
           @click="runAndClose(() => setEnhancedGlass(!store.enhancedGlass))"
         >
           <span class="mi-check">{{ store.enhancedGlass && isGlassTheme ? '✓' : '' }}</span>
@@ -335,11 +422,21 @@ onBeforeUnmount(() => {
 
         <div class="menu-sep" />
 
-        <button type="button" class="menu-item" @click="runAndClose(() => openSidebarSection('mask'))">
+        <button
+          type="button"
+          class="menu-item"
+          :disabled="isVideo"
+          :title="isVideo ? tx('视频编辑时蒙版不可用', 'Masks are unavailable in video mode') : ''"
+          @click="runAndClose(() => openSidebarSection('mask'))"
+        >
           <span class="mi-check">{{ store.activeTab === 'mask' ? '•' : '' }}</span>
           <span class="mi-label">{{ t('tab.mask') }}</span>
         </button>
-        <button type="button" class="menu-item" @click="runAndClose(() => openSidebarSection('stamp'))">
+        <button type="button" class="menu-item" @click="runAndClose(() => openSidebarSection('denoise'))">
+          <span class="mi-check">{{ store.activeTab === 'denoise' ? '•' : '' }}</span>
+          <span class="mi-label">{{ tx('图片降噪', 'Denoise & Grain') }}</span>
+        </button>
+        <button type="button" class="menu-item" :disabled="isVideo" @click="runAndClose(() => openSidebarSection('stamp'))">
           <span class="mi-check">{{ store.activeTab === 'stamp' ? '•' : '' }}</span>
           <span class="mi-label">{{ tx('仿制图章', 'Clone Stamp') }}</span>
         </button>
@@ -391,7 +488,7 @@ onBeforeUnmount(() => {
 
         <div class="menu-sep" />
 
-        <button type="button" class="menu-item" @click="runAndClose(() => openAiStudio())">
+        <button type="button" class="menu-item" :disabled="isVideo" @click="runAndClose(() => openAiStudio())">
           <span class="mi-check">{{ store.aiStudioOpen ? '✓' : '' }}</span>
           <span class="mi-label">{{ tx('景深与仿色', 'DOF & Color Match') }}</span>
         </button>
@@ -492,7 +589,7 @@ onBeforeUnmount(() => {
 .menu-subpopup {
   top: -5px;
   left: calc(100% + 4px);
-  min-width: 184px;
+  min-width: 196px;
 }
 
 .menu-item {
@@ -567,5 +664,46 @@ onBeforeUnmount(() => {
   height: 1px;
   margin: 4px 8px;
   background: var(--line);
+}
+
+/* 主题弹窗底部深浅色切换条 */
+.theme-mode-bar {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  padding: 3px 4px 2px;
+}
+.theme-mode-bar.disabled {
+  opacity: 0.4;
+  filter: grayscale(1);
+}
+.tm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease), border-color 0.12s var(--ease);
+}
+.tm-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.tm-btn.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+.tm-btn:disabled {
+  cursor: not-allowed;
+  color: var(--text-3);
+  background: var(--surface-1);
 }
 </style>

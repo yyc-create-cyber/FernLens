@@ -10,7 +10,6 @@ import { NButton, NInput, NInputNumber, NModal, NSelect, NSlider, NSwitch } from
 import { useEditor, saveAiConfig, refreshLocalAI, initAiConfig } from '@/stores/editor'
 import { isEn, t, tx } from '@/lib/i18n'
 import Icon from '@/components/Icon'
-import ThinkingGauge from '@/components/ThinkingGauge.vue'
 import {
   AI_FORMAT_META,
   AI_STRENGTH_MAX,
@@ -132,6 +131,26 @@ const IMAGE_OUTPUT_FMT_OPTIONS = computed(() => [
 
 const MAX_TOKENS_QUICK = [1024, 2048, 4096, 8192]
 const THINKING_BUDGET_QUICK = [1024, 4096, 8192, 16384, 24576]
+
+const THINKING_STEPS: { value: ThinkingEffort; zh: string; en: string }[] = [
+  { value: '', zh: '自动', en: 'Auto' },
+  { value: 'off', zh: '关闭', en: 'Off' },
+  { value: 'low', zh: '低', en: 'Low' },
+  { value: 'medium', zh: '中', en: 'Med' },
+  { value: 'high', zh: '高', en: 'High' },
+  { value: 'max', zh: '最高', en: 'Max' },
+]
+
+function thinkingStepIndex(val: ThinkingEffort | undefined): number {
+  const v = val ?? ''
+  const idx = THINKING_STEPS.findIndex((s) => s.value === v)
+  return idx >= 0 ? idx : 0
+}
+
+function thinkingStepLabel(val: ThinkingEffort | undefined): string {
+  const item = THINKING_STEPS[thinkingStepIndex(val)]
+  return tx(item.zh, item.en)
+}
 
 // ---- 本地引擎 ----
 const local = computed(() => store.localAI)
@@ -1021,12 +1040,40 @@ async function onSavePrefs(): Promise<void> {
 
             <!-- 语言模型参数 -->
             <template v-if="editorKind === 'llm'">
-              <!-- 自定义思考深度（Codex 样式仪表盘） -->
+              <!-- 默认思考深度（简洁线点式滑条） -->
               <div class="thinking-box">
-                <ThinkingGauge
-                  :model-value="editingProvider.settings.thinkingEffort ?? ''"
-                  @update:model-value="(v: ThinkingEffort) => { if (editingProvider) editingProvider.settings.thinkingEffort = v }"
-                />
+                <div class="setting-head">
+                  <span class="f-label-top">{{ tx('默认思考深度', 'Default Thinking Depth') }}</span>
+                  <span class="hint-inline">{{ thinkingStepLabel(editingProvider.settings.thinkingEffort) }}</span>
+                </div>
+
+                <div class="think-line-wrap" role="radiogroup" :aria-label="tx('默认思考深度', 'Default Thinking Depth')">
+                  <div class="think-line-rail">
+                    <div
+                      class="think-line-fill"
+                      :style="{ width: `${(thinkingStepIndex(editingProvider.settings.thinkingEffort) / (THINKING_STEPS.length - 1)) * 100}%` }"
+                    />
+                  </div>
+                  <div class="think-line-nodes">
+                    <button
+                      v-for="(step, idx) in THINKING_STEPS"
+                      :key="step.value || 'auto'"
+                      type="button"
+                      role="radio"
+                      class="think-node"
+                      :aria-checked="(editingProvider.settings.thinkingEffort ?? '') === step.value"
+                      :class="{
+                        on: (editingProvider.settings.thinkingEffort ?? '') === step.value,
+                        passed: idx <= thinkingStepIndex(editingProvider.settings.thinkingEffort),
+                      }"
+                      @click="editingProvider.settings.thinkingEffort = step.value"
+                    >
+                      <span class="think-node-dot" />
+                      <span class="think-node-label">{{ tx(step.zh, step.en) }}</span>
+                    </button>
+                  </div>
+                </div>
+
                 <span class="setting-hint">
                   {{ tx('适配 OpenAI / Anthropic / Gemini / DeepSeek / 通义等推理参数，不支持的模型自动降级', 'Maps to reasoning_effort / thinking budget; auto-falls back if unsupported') }}
                 </span>
@@ -2017,28 +2064,74 @@ async function onSavePrefs(): Promise<void> {
   background: var(--surface-2);
   border: 1px solid var(--line);
 }
-.thinking-pills {
+.think-line-wrap {
+  position: relative;
+  padding: 6px 8px 2px;
+  user-select: none;
+}
+.think-line-rail {
+  position: absolute;
+  left: 22px;
+  right: 22px;
+  top: 13px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--line-2);
+  pointer-events: none;
+}
+.think-line-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.16s var(--ease);
+}
+.think-line-nodes {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+  align-items: flex-start;
+  justify-content: space-between;
 }
-.think-pill {
-  height: 25px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--line-2);
-  background: var(--surface-1);
-  color: var(--text-2);
-  font-size: 11px;
-  font-weight: 500;
+.think-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   cursor: pointer;
-  transition: all 0.14s var(--ease);
 }
-.think-pill:hover { border-color: var(--accent-line); color: var(--text); }
-.think-pill.on {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-  color: var(--accent-text);
+.think-node-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--panel-solid);
+  border: 2px solid var(--line-3);
+  transition: transform 0.14s var(--ease), border-color 0.14s var(--ease), background 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+.think-node:hover .think-node-dot {
+  border-color: var(--accent);
+  transform: scale(1.14);
+}
+.think-node.passed .think-node-dot {
+  border-color: var(--accent);
+}
+.think-node.on .think-node-dot {
+  background: var(--accent);
+  border-color: var(--accent);
+  transform: scale(1.18);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.think-node-label {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  transition: color 0.14s var(--ease);
+}
+.think-node:hover .think-node-label { color: var(--text-2); }
+.think-node.on .think-node-label {
+  color: var(--text);
   font-weight: 600;
 }
 .budget-row {

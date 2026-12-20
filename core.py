@@ -164,8 +164,8 @@ def linear_to_rgb8(lin: np.ndarray) -> np.ndarray:
 CURVE_CHANNELS = ("master", "red", "green", "blue")
 GRADING_RANGES = ("shadows", "midtones", "highlights", "global")
 
-# 效果字段（清晰度/降噪/锐度/去朦胧）
-EFFECT_FIELDS = ("clarity", "denoise", "sharpen", "dehaze")
+# 效果字段（清晰度/降噪/降噪-杂色/增加噪点/锐度/去朦胧）
+EFFECT_FIELDS = ("clarity", "denoise", "denoise_color", "grain", "sharpen", "dehaze")
 
 # 取色器预设色相：名称 -> 色相（度）
 HS_PRESETS = (("红", 0.0), ("橙", 30.0), ("黄", 60.0), ("绿", 120.0),
@@ -221,6 +221,8 @@ class MaskAdjustments:
     vibrance: float = 0.0
     clarity: float = 0.0
     denoise: float = 0.0
+    denoise_color: float = 0.0
+    grain: float = 0.0
     sharpen: float = 0.0
     dehaze: float = 0.0
 
@@ -233,7 +235,7 @@ class MaskAdjustments:
         if any(getattr(self, f) != 0.0 for f in (
                 "exposure", "contrast", "highlights", "shadows", "whites", "blacks",
                 "temperature", "tint", "saturation", "vibrance",
-                "clarity", "denoise", "sharpen", "dehaze")):
+                "clarity", "denoise", "denoise_color", "grain", "sharpen", "dehaze")):
             return False
         for pts in self.curves.values():
             if [tuple(p) for p in pts] != [tuple(p) for p in _DIAGONAL]:
@@ -361,9 +363,11 @@ class Adjustments:
     vibrance: float = 0.0      # -100..100
     blackwhite: float = 0.0    # 0..100 黑白混合（100 = 完全灰度）
 
-    # ---- 效果 ----
+    # ---- 效果与降噪 ----
     clarity: float = 0.0       # -100..100 清晰度（中频局部对比）
-    denoise: float = 0.0       # 0..100    降噪（感知域双边缘滤波）
+    denoise: float = 0.0       # 0..100    降噪（黑白/亮度噪点，支持 GPU）
+    denoise_color: float = 0.0 # 0..100    降噪-杂色（彩色/色度噪点，支持 GPU）
+    grain: float = 0.0         # 0..100    增加噪点（黑白/亮度颗粒，支持 GPU）
     sharpen: float = 0.0       # 0..100    锐度（USM）
     dehaze: float = 0.0        # -100..100 去朦胧
 
@@ -392,7 +396,8 @@ class Adjustments:
         """全部为默认值时可直接跳过处理（快速预览 / 保存原图）。"""
         for name in ("temperature", "tint", "exposure", "contrast", "highlights",
                      "shadows", "whites", "blacks", "saturation", "vibrance",
-                     "clarity", "denoise", "sharpen", "dehaze", "blackwhite"):
+                     "clarity", "denoise", "denoise_color", "grain",
+                     "sharpen", "dehaze", "blackwhite"):
             if getattr(self, name) != 0.0:
                 return False
         for pts in self.curves.values():
@@ -1037,6 +1042,21 @@ def sample_patch(rgb8: np.ndarray, x: int, y: int, patch: int = 5):
     return region.reshape(-1, 3).astype(np.float32).mean(axis=0) / np.float32(255.0)
 
 
+def is_pure_black_or_white(color) -> str:
+    """判断采样得到的 sRGB 颜色（0..1）是否属于纯黑或纯白区域。
+
+    返回 'black' | 'white' | ''。纯黑/纯白像素无有效色相/彩度信息，不能用于取色修饰。
+    """
+    r, g, b = float(color[0]), float(color[1]), float(color[2])
+    mx = max(r, g, b)
+    mn = min(r, g, b)
+    if mx <= 0.04:
+        return "black"
+    if mn >= 0.96:
+        return "white"
+    return ""
+
+
 # ---- 绕灰度轴旋转色相（正交基分解，避免 HxWx3 临时数组）----
 _LU = LUMA / np.linalg.norm(LUMA)
 _U = np.cross(_LU, np.array([0.0, 0.0, 1.0]))
@@ -1063,15 +1083,24 @@ def rotate_hue(rgb: np.ndarray, theta: np.ndarray) -> np.ndarray:
 
 
 def picker_mask(hsv, hue_deg: float, span_deg: float) -> np.ndarray:
-    """色相环形距离蒙版 × 彩度蒙版。"""
-    h, s, _ = hsv
+    """色相环形距离蒙版 × 彩度蒙版 × 纯黑/纯白排除蒙版。
+
+    无论选取何种颜色，纯黑（max(r,g,b) 接近 0）与纯白（min(r,g,b) 接近 1）区域
+    权重恒为 0，一律不做颜色修饰。
+    """
+    h, s, v = hsv
     center = (float(hue_deg) % 360.0) / 360.0
     half = max(float(span_deg), 2.0) / 360.0
     dist = np.abs(h - np.float32(center))
     dist = np.minimum(dist, np.float32(1.0) - dist)      # 环形距离，最大 0.5
     w_hue = np.float32(1.0) - smoothstep(half * np.float32(0.35), half, dist)
     w_sat = smoothstep(np.float32(0.04), np.float32(0.30), s)  # 不影响灰像素
-    return (w_hue * w_sat).astype(np.float32)
+    # 排除纯黑区域（v <= 0.03 严格为 0，避免暗部极微弱噪声因高 s 被误改）
+    w_not_black = smoothstep(np.float32(0.03), np.float32(0.08), v)
+    # 排除纯白区域（min(r,g,b) = v*(1-s) >= 0.97 严格为 0，同时保留亮饱和色如纯红/纯黄）
+    mn = v * (np.float32(1.0) - s)
+    w_not_white = np.float32(1.0) - smoothstep(np.float32(0.92), np.float32(0.97), mn)
+    return (w_hue * w_sat * w_not_black * w_not_white).astype(np.float32)
 
 
 def apply_pickers(img: np.ndarray, pickers) -> np.ndarray:
@@ -1178,21 +1207,13 @@ def _denoise_sigmas(amount: float) -> tuple:
 
 
 def apply_denoise(img: np.ndarray, amount: float,
-                  noise_ref: float | None = None) -> np.ndarray:
-    """降噪：感知域亮色分离双边滤波 + 亮度细节回注。
+                  noise_ref: float | None = None,
+                  include_chroma: bool = True) -> np.ndarray:
+    """降噪：感知域双边滤波 + 亮度细节回注。
 
-    1. sRGB 感知域（gamma 编码）转 YCrCb；
-    2. 亮度与色度各走一遍双边滤波：亮度用「两遍」轻滤（噪声逐遍衰减，
-       中低对比纹理保住），色度用大 sigmaColor 一次滤净（色斑去得干净）；
-       注意不能用单通道 bilateralFilter：OpenCV 5 该路径走 IPP 派发，
-       跨线程结果不一致（差 ~1e-7），会破坏分块并行的逐位一致验收；
-    3. 被滤掉的亮度高频层按「结构权重」回注：高频在若干像素上同号聚集
-       说明是真结构（边缘/纹理），回注比例高（0.35）；散乱高频是噪声，
-       只按 1-0.9a 回注。平坦区因此保持干净，纹理区不会发“肉”；
-    4. 合并转回线性光。0 为恒等。分块并行时依赖 halo（见 mask_halo）。
-
-    noise_ref 为整幅图的噪声基线（见 GlobalStats.noise_ref）：分块时各块必须
-    用同一个值，否则细节掩膜不一致、接缝处会出现横条。None 表示就地估计。
+    - include_chroma=True（默认，兼容独立调用）：同时滤亮度与色度；
+    - include_chroma=False（流水线「降噪」滑块）：仅滤亮度（黑白噪点），保留色度由
+      apply_denoise_color 独立控制。
     """
     if amount == 0:
         return img
@@ -1200,36 +1221,28 @@ def apply_denoise(img: np.ndarray, amount: float,
     sigma_space, sigma_y, sigma_c = _denoise_sigmas(amount)
     x = _gamma_encode(img)
     ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
-    # 两次双边滤波串行执行：cv2 的 IPP 分块结果依赖当前可用线程数，
-    # 并行跑会让输出与串行差到 2%，破坏逐位一致验收
     y_src = ycc[..., 0]
     y_den = y_src
-    # 三遍轻滤：半径小（≈1.5σ）但串起来等效支持域够大。单通道 float32 的
-    # bilateral 走慢路径（0.37MP 单遍 300ms，三通道只要 95ms），所以复制成
-    # 三通道再滤；三通道的颜色距离是各通道欧氏距离，等价于 σ/√3，
-    # 因此这里把 sigma 乘回 √3 才能得到与单通道相同的强度。
     sy3 = sigma_y * 1.7320508
     for _ in range(3):
         y_den = cv2.bilateralFilter(cv2.merge([y_den, y_den, y_den]),
                                     0, sy3, sigma_space)[..., 0]
-    c_den = cv2.bilateralFilter(ycc, 0, sigma_c, sigma_space)
+    c_den = cv2.bilateralFilter(ycc, 0, sigma_c, sigma_space) if include_chroma else ycc
 
     detail = y_src - y_den
-    gain = np.float32(1.0 - 0.9 * a)         # 噪声（散乱高频）的回注比例
-    # 结构判定：高频在 3px 尺度上同号聚集 = 真结构；噪声零均值，平滑后趋零
+    gain = np.float32(1.0 - 0.9 * a)
     struct = cv2.GaussianBlur(detail, (0, 0), 3.0)
     np.abs(struct, out=struct)
     if noise_ref is not None:
         med = float(noise_ref)
     else:
-        med = float(np.median(struct[::4, ::4]))  # 就地估计（采样子集，省排序开销）
+        med = float(np.median(struct[::4, ::4]))
     if med > 1e-7:
         t0, t1 = np.float32(1.2 * med), np.float32(4.2 * med)
         struct -= t0
         struct *= np.float32(1.0 / (t1 - t0))
         np.clip(struct, 0.0, 1.0, out=struct)
-        struct *= np.float32(3.0) - struct * np.float32(2.0)   # smoothstep
-        # 映射到 [gain, kmax]：kmax 至少与 gain 相同，低强度档不会被“提亮”细节
+        struct *= np.float32(3.0) - struct * np.float32(2.0)
         kmax = max(0.35, float(gain))
         struct *= np.float32(kmax - float(gain))
         struct += gain
@@ -1238,6 +1251,63 @@ def apply_denoise(img: np.ndarray, amount: float,
     y_out = y_den + detail * (struct if struct is not None else gain)
     out = cv2.merge([y_out, c_den[..., 1], c_den[..., 2]])
     return to_linear(cv2.cvtColor(out, cv2.COLOR_YCrCb2RGB))
+
+
+def apply_denoise_luma(img: np.ndarray, amount: float,
+                       noise_ref: float | None = None) -> np.ndarray:
+    """降噪（黑白/亮度噪点）：仅处理 Y 亮度通道，不改变色彩。"""
+    if amount == 0:
+        return img
+    return apply_denoise(img, amount, noise_ref=noise_ref, include_chroma=False)
+
+
+def apply_denoise_color(img: np.ndarray, amount: float) -> np.ndarray:
+    """降噪-杂色（彩色噪点）：仅对 Cr/Cb 色度通道做双边滤波，严格保持亮度细节清晰。"""
+    if amount == 0:
+        return img
+    a = float(np.clip(amount / 100.0, 0.0, 1.0))
+    sigma_space = 2.2 + 4.0 * a
+    sigma_c = 0.05 + 0.28 * a
+    x = _gamma_encode(img)
+    ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
+    c_den = cv2.bilateralFilter(ycc, 0, sigma_c, sigma_space)
+    out = cv2.merge([ycc[..., 0], c_den[..., 1], c_den[..., 2]])
+    return to_linear(cv2.cvtColor(out, cv2.COLOR_YCrCb2RGB))
+
+
+def _hash_u01_np(n: np.ndarray) -> np.ndarray:
+    n = (n ^ np.uint32(61)) ^ (n >> np.uint32(16))
+    n = n * np.uint32(9)
+    n = n ^ (n >> np.uint32(4))
+    n = n * np.uint32(0x27D4EB2D)
+    n = n ^ (n >> np.uint32(15))
+    return (n & np.uint32(0x00FFFFFF)).astype(np.float32) * np.float32(1.0 / 16777216.0)
+
+
+def apply_grain(img: np.ndarray, amount: float, y_offset: int = 0) -> np.ndarray:
+    """增加噪点（黑白颗粒）：按像素坐标确定性生成零均值单色胶片颗粒（与 GPU 内核同公式）。"""
+    if amount == 0:
+        return img
+    h, w = img.shape[:2]
+    amp = np.float32(np.clip(amount / 100.0, 0.0, 1.0) * 0.14)
+    ys = (np.arange(y_offset, y_offset + h, dtype=np.uint32) * np.uint32(374761393))[:, None]
+    xs = (np.arange(w, dtype=np.uint32) * np.uint32(668265263))[None, :]
+    with np.errstate(over="ignore"):
+        seed = ys + xs
+        u1 = _hash_u01_np(seed ^ np.uint32(0x9E3779B9))
+        u2 = _hash_u01_np(seed ^ np.uint32(0x85EBCA6B))
+        u3 = _hash_u01_np(seed ^ np.uint32(0xC2B2AE35))
+    noise = (u1 + u2 + u3 - np.float32(1.5)) * np.float32(1.1547005)
+    g = _gamma_encode(img)
+    lum = np.clip(
+        g[..., 0] * np.float32(0.299)
+        + g[..., 1] * np.float32(0.587)
+        + g[..., 2] * np.float32(0.114),
+        0.0, 1.0,
+    )
+    env = np.float32(0.35) + np.float32(0.65) * (np.float32(4.0) * lum * (np.float32(1.0) - lum))
+    delta = (noise * amp * env)[..., None]
+    return to_linear(np.clip(g + delta, 0.0, 1.0))
 
 
 def apply_dehaze(img: np.ndarray, amount: float, A: float | None = None,
@@ -1284,23 +1354,30 @@ def apply_dehaze(img: np.ndarray, amount: float, A: float | None = None,
 
 
 def apply_effects(img: np.ndarray, params, low: np.ndarray | None = None,
-                  stats: "GlobalStats | None" = None) -> np.ndarray:
+                  stats: "GlobalStats | None" = None,
+                  y_offset: int = 0,
+                  skip_denoise: bool = False) -> np.ndarray:
     """按顺序应用效果调节；params 只需具备
-    clarity/denoise/sharpen/dehaze 字段。
-
-    low 为预先算好的低频图（清晰度用，见 LowResRenderer）；
-    stats 提供全局统计（去朦胧的大气光与平滑半径，见 GlobalStats）。
+    clarity/denoise/denoise_color/grain/sharpen/dehaze 字段。
     """
-    if not (params.clarity or params.denoise or params.sharpen or params.dehaze):
+    den = 0.0 if skip_denoise else float(getattr(params, "denoise", 0.0))
+    denc = 0.0 if skip_denoise else float(getattr(params, "denoise_color", 0.0))
+    gr = float(getattr(params, "grain", 0.0))
+    if not (params.clarity or den or denc or gr or params.sharpen or params.dehaze):
         return img
     out = apply_clarity(img, params.clarity, low)
-    out = apply_denoise(out, params.denoise,
-                        stats.noise_ref if stats is not None else None)
+    if den:
+        out = apply_denoise_luma(out, den,
+                                 stats.noise_ref if stats is not None else None)
+    if denc:
+        out = apply_denoise_color(out, denc)
     out = apply_sharpen(out, params.sharpen)
     if stats is not None:
         out = apply_dehaze(out, params.dehaze, stats.A, stats.sigma)
     else:
         out = apply_dehaze(out, params.dehaze)
+    if gr:
+        out = apply_grain(out, gr, y_offset=y_offset)
     return out
 
 
@@ -1761,7 +1838,7 @@ def apply_masked_adjustments(img: np.ndarray, masks, renderer: "MaskRenderer | N
         else:
             mask = render_mask(m, img.shape[:2])
         local = apply_basic(img, m.adj)
-        local = apply_effects(local, m.adj, low, stats)
+        local = apply_effects(local, m.adj, low, stats, y_offset=y0)
         local = apply_curves_fast(local, m.adj.curves)
         local = apply_color_grading(local, m.adj.wheels, m.adj.blend)
         local = apply_pickers(local, m.adj.pickers)
@@ -1801,6 +1878,9 @@ def mask_halo(params, h: int, w: int) -> int:
     if eff["denoise"]:
         # 亮度跑三遍双边：边界影响半径按三遍叠加（≈1.5σ×3）计，否则分块会出接缝
         halo = max(halo, int(_denoise_sigmas(eff["denoise"])[0] * 6.0) + 8)
+    if eff["denoise_color"]:
+        ac = float(np.clip(eff["denoise_color"] / 100.0, 0.0, 1.0))
+        halo = max(halo, int((2.2 + 4.0 * ac) * 3.0) + 8)
     return halo
 
 
@@ -2429,7 +2509,48 @@ def _gpu_eligible(params) -> bool:
     """纯逐像素阶段（无效果/蒙版/取色器）才交给 GPU，避免来回搬运抵消收益。"""
     return not (params.masks or params.pickers
                 or params.clarity or params.denoise
+                or getattr(params, "denoise_color", 0.0)
+                or getattr(params, "grain", 0.0)
                 or params.sharpen or params.dehaze)
+
+
+def _gpu_noise_only_eligible(params) -> bool:
+    """仅含基础影调 + 降噪/降噪-杂色/增加噪点 + 曲线/分级/黑白时，整链可直接走 GPU。"""
+    if params.masks or params.pickers or params.clarity or params.sharpen or params.dehaze:
+        return False
+    return bool(params.denoise or getattr(params, "denoise_color", 0.0) or getattr(params, "grain", 0.0))
+
+
+def _try_gpu_noise(lin: np.ndarray, denoise: float, denoise_color: float, grain: float) -> np.ndarray | None:
+    """尝试在 OpenCL GPU 上执行降噪 / 降噪-杂色 / 增加黑白噪点；失败返回 None。"""
+    try:
+        from gpu import process_noise_linear
+    except Exception:
+        return None
+    return process_noise_linear(lin, denoise=denoise, denoise_color=denoise_color, grain=grain)
+
+
+def _try_gpu_with_noise(params, lin: np.ndarray) -> np.ndarray | None:
+    """纯 GPU 整链（基础 -> GPU 降噪/噪点 -> GPU 曲线/分级/黑白/sRGB）。"""
+    work = _compute_tone(params, lin)
+    if work is None:
+        return None
+    work = _try_gpu_noise(
+        work,
+        float(getattr(params, "denoise", 0.0)),
+        float(getattr(params, "denoise_color", 0.0)),
+        float(getattr(params, "grain", 0.0)),
+    )
+    if work is None:
+        return None
+    # 基础与噪点已完成：用零基础副本走 GPU process_simple 完成曲线/分级/黑白/sRGB 编码
+    post = params.copy()
+    for k in _BASIC_FIELDS:
+        setattr(post, k, 0.0)
+    post.denoise = 0.0
+    post.denoise_color = 0.0
+    post.grain = 0.0
+    return _try_gpu(post, work)
 
 
 def _try_gpu(params, lin: np.ndarray) -> np.ndarray | None:
@@ -2470,14 +2591,15 @@ def _process_rows(params, lin: np.ndarray, y0: int, y1: int, pad: int,
                   renderer: "MaskRenderer | None" = None,
                   low_res: "LowResRenderer | None" = None,
                   stats: "GlobalStats | None" = None,
-                  tone: "np.ndarray | None" = None) -> np.ndarray:
+                  tone: "np.ndarray | None" = None,
+                  skip_denoise: bool = False) -> np.ndarray:
     """处理行区间 [y0, y1)（含 pad 像素的上下文），返回该区间的结果。
 
     pad 为锐度/去朦胧模糊所需的邻域重叠；清晰度（低频图）、蒙版（粗渲染上采样）
     与去朦胧（大气光统计）都由整图级对象提供，保证分块之间逐位一致、无接缝。
 
-    tone 为整图级的「基础影调」结果（GPU 算出，float32 线性光）。给出时跳过
-    apply_basic；低频图/蒙版/统计仍基于原始 lin，与 CPU 路径完全同源。
+    tone 为整图级的「基础影调」（或基础+GPU降噪）结果（float32 线性光）。给出时跳过
+    apply_basic；skip_denoise=True 时同时跳过全局降噪与杂色降噪。
     """
     h = lin.shape[0]
     a = max(0, y0 - pad)
@@ -2489,7 +2611,8 @@ def _process_rows(params, lin: np.ndarray, y0: int, y1: int, pad: int,
         out = tone[a:b] if tone is lin else tone[a:b].copy()
     else:
         out = apply_basic(lin[a:b], params)
-    out = apply_effects(out, params, low, stats)                      # 2. 效果
+    out = apply_effects(out, params, low, stats, y_offset=a,
+                        skip_denoise=skip_denoise)                    # 2. 效果与降噪/颗粒
     out = apply_curves_fast(out, params.curves)                       # 3. 曲线
     out = apply_color_grading(out, params.wheels, params.blend)       # 4. 颜色分级
     out = apply_masked_adjustments(out, params.masks, renderer=renderer,
@@ -2510,21 +2633,18 @@ class CancelledError(RuntimeError):
 
 
 def _process_band(params, lin: np.ndarray, tone=None,
-                  auto_tone: bool = True) -> np.ndarray:
-    """整幅图的完整流水线（单线程路径，pad=0）。
-
-    auto_tone 为真且确实有效果算子要跑时，自行取整图级基础影调（与
-    process_linear 走同一条 GPU 路径），这样「单块整幅」与「分块并行」
-    的对照才是在比同一套算子，而不是比 CPU/GPU 的舍入差。
-    """
+                  auto_tone: bool = True,
+                  skip_denoise: bool = False) -> np.ndarray:
+    """整幅图的完整流水线（单线程路径，pad=0）。"""
     eff = _mask_effect_strengths(params)
     if tone is None and auto_tone and any(eff[f] for f in EFFECT_FIELDS):
         tone = _compute_tone(params, lin)
     renderer = MaskRenderer(params.masks, lin.shape[:2]) if params.masks else None
     low_res = LowResRenderer(lin, bool(eff["clarity"]))
-    stats = GlobalStats(lin, bool(eff["dehaze"]), eff["denoise"])
+    stats = GlobalStats(lin, bool(eff["dehaze"]),
+                        0.0 if skip_denoise else eff["denoise"])
     return _process_rows(params, lin, 0, lin.shape[0], 0, renderer, low_res,
-                         stats, tone)
+                         stats, tone, skip_denoise=skip_denoise)
 
 
 def _compute_tone(params, lin: np.ndarray) -> np.ndarray | None:
@@ -2558,20 +2678,36 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
         if out is not None:
             return out
 
+    # 基础 + 降噪/降噪-杂色/增加噪点 + 曲线/分级/黑白：全链走 OpenCL GPU
+    if _GPU_ENABLED and _gpu_noise_only_eligible(params):
+        out = _try_gpu_with_noise(params, lin)
+        if out is not None:
+            return out
+
     h, w = lin.shape[:2]
-    pad = mask_halo(params, h, w)
-    # 有模糊类效果（清晰度/降噪/锐化/去朦胧）时，cv2 内部并行已经吃满核心，
-    # 再按行分太多块只会让 halo 重复计算和线程争抢（实测 8 块慢 1.5 倍）；
-    # 纯逐像素链（无效果）反而是 numpy 单线程算子，分块越多越快。
     eff_pre = _mask_effect_strengths(params)
     heavy = any(eff_pre[f] for f in EFFECT_FIELDS)
 
-    # 基础影调整段可以整幅交给 GPU（效果/曲线/分级/蒙版仍在 CPU、顺序不变）。
-    # 只有「真的有效果算子要跑」时才值得：否则上面的整链 GPU 路径已经覆盖。
+    # 基础影调整段可以整幅交给 GPU；若同时有全局降噪/杂色降噪且无全局清晰度，
+    # 也可把全局降噪一并提前交给 GPU 完成，大幅提速且无分块接缝。
     tone = None
+    skip_denoise = False
     if heavy and _GPU_ENABLED:
         tone = _compute_tone(params, lin)
+        has_global_dn = bool(getattr(params, "denoise", 0.0) or getattr(params, "denoise_color", 0.0))
+        if has_global_dn and not params.clarity and h * w >= GPU_BASIC_MIN_PIXELS:
+            base_for_dn = tone if tone is not None else apply_basic(lin, params)
+            dn_gpu = _try_gpu_noise(
+                base_for_dn,
+                float(getattr(params, "denoise", 0.0)),
+                float(getattr(params, "denoise_color", 0.0)),
+                0.0,
+            )
+            if dn_gpu is not None:
+                tone = dn_gpu
+                skip_denoise = True
 
+    pad = mask_halo(params, h, w)
     workers = 1
     if h * w >= PARALLEL_MIN_PIXELS:
         workers = _MAX_WORKERS if heavy else max(2, min(8, os.cpu_count() or 2))
@@ -2585,14 +2721,16 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
         if not parallel:
             if should_cancel is not None and should_cancel():
                 raise CancelledError("已取消")
-            return _process_band(params, lin, tone, auto_tone=False)
+            return _process_band(params, lin, tone, auto_tone=False,
+                                 skip_denoise=skip_denoise)
 
         eff = eff_pre
         out = np.empty(lin.shape, dtype=np.uint8)
         bounds = np.linspace(0, h, workers + 1).astype(int)
         renderer = MaskRenderer(params.masks, (h, w)) if params.masks else None
         low_res = LowResRenderer(lin, bool(eff["clarity"]))
-        stats = GlobalStats(lin, bool(eff["dehaze"]), eff["denoise"])
+        stats = GlobalStats(lin, bool(eff["dehaze"]),
+                            0.0 if skip_denoise else eff["denoise"])
 
         def work(i: int):
             if should_cancel is not None and should_cancel():
@@ -2601,7 +2739,8 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
             if y1 <= y0:
                 return
             out[y0:y1] = _process_rows(params, lin, y0, y1, pad, renderer,
-                                       low_res, stats, tone)
+                                       low_res, stats, tone,
+                                       skip_denoise=skip_denoise)
 
         list(_executor().map(work, range(workers)))
         if should_cancel is not None and should_cancel():

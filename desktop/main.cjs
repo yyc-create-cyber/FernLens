@@ -26,6 +26,10 @@ const IMAGE_FILTERS = [
     'raf', 'orf', 'pef', 'x3f', 'erf', 'kdc', 'dcr', 'mef', 'mos', 'mrw', 'fff', 'r3d'] },
 ]
 
+const VIDEO_FILTERS = [
+  { name: '视频文件', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'flv', 'wmv', 'mpg', 'mpeg'] },
+]
+
 function killBackend() {
   if (!backend) return
   const pid = backend.pid
@@ -211,6 +215,15 @@ ipcMain.handle('open-image-dialog', async () => {
   return r.canceled || !r.filePaths.length ? null : r.filePaths
 })
 
+ipcMain.handle('open-video-dialog', async () => {
+  const r = await dialog.showOpenDialog(mainWindow, {
+    title: '导入视频（可多选）',
+    filters: VIDEO_FILTERS,
+    properties: ['openFile', 'multiSelections'],
+  })
+  return r.canceled || !r.filePaths.length ? null : r.filePaths
+})
+
 ipcMain.handle('save-image-dialog', async (_ev, { defaultName }) => {
   const r = await dialog.showSaveDialog(mainWindow, {
     title: '保存图像',
@@ -221,6 +234,15 @@ ipcMain.handle('save-image-dialog', async (_ev, { defaultName }) => {
       { name: 'WebP', extensions: ['webp'] },
       { name: 'TIFF', extensions: ['tif'] },
     ],
+  })
+  return r.canceled || !r.filePath ? null : r.filePath
+})
+
+ipcMain.handle('save-video-dialog', async (_ev, { defaultName }) => {
+  const r = await dialog.showSaveDialog(mainWindow, {
+    title: '导出视频（烧入 LUT）',
+    defaultPath: defaultName || 'fernlens_graded.mp4',
+    filters: [{ name: 'MP4 视频', extensions: ['mp4'] }],
   })
   return r.canceled || !r.filePath ? null : r.filePath
 })

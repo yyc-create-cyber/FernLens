@@ -32,7 +32,7 @@ export interface MaskAdjustments {
   exposure: number; contrast: number; highlights: number; shadows: number
   whites: number; blacks: number; temperature: number; tint: number
   saturation: number; vibrance: number
-  clarity: number; denoise: number; sharpen: number; dehaze: number
+  clarity: number; denoise: number; denoise_color: number; grain: number; sharpen: number; dehaze: number
   curves: Curves
   blend: number
   wheels: Record<GradingRange, WheelState>
@@ -80,7 +80,7 @@ export interface Adjustments {
   exposure: number; contrast: number; highlights: number; shadows: number
   whites: number; blacks: number
   saturation: number; vibrance: number; blackwhite: number
-  clarity: number; denoise: number; sharpen: number; dehaze: number
+  clarity: number; denoise: number; denoise_color: number; grain: number; sharpen: number; dehaze: number
   curves: Curves
   blend: number
   wheels: Record<GradingRange, WheelState>
@@ -109,7 +109,7 @@ export function defaultMaskAdjustments(): MaskAdjustments {
   return {
     exposure: 0, contrast: 0, highlights: 0, shadows: 0,
     whites: 0, blacks: 0, temperature: 0, tint: 0,
-    saturation: 0, vibrance: 0, clarity: 0, denoise: 0, sharpen: 0, dehaze: 0,
+    saturation: 0, vibrance: 0, clarity: 0, denoise: 0, denoise_color: 0, grain: 0, sharpen: 0, dehaze: 0,
     curves: defaultCurves(), blend: 50, wheels: defaultWheels(), pickers: [],
   }
 }
@@ -181,7 +181,7 @@ export function defaultAdjustments(): Adjustments {
     temperature: 0, tint: 0,
     exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
     saturation: 0, vibrance: 0, blackwhite: 0,
-    clarity: 0, denoise: 0, sharpen: 0, dehaze: 0,
+    clarity: 0, denoise: 0, denoise_color: 0, grain: 0, sharpen: 0, dehaze: 0,
     curves: defaultCurves(), blend: 50, wheels: defaultWheels(),
     pickers: [], masks: [],
   }
@@ -197,7 +197,7 @@ export const TONE_FIELDS = [
 ] as const
 export type ToneField = (typeof TONE_FIELDS)[number]
 
-export const EFFECT_FIELDS = ['clarity', 'denoise', 'sharpen', 'dehaze'] as const
+export const EFFECT_FIELDS = ['clarity', 'denoise', 'denoise_color', 'grain', 'sharpen', 'dehaze'] as const
 export type EffectField = (typeof EFFECT_FIELDS)[number]
 
 export const SCALAR_ADJ_FIELDS = [...TONE_FIELDS, ...EFFECT_FIELDS] as const

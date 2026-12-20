@@ -5,8 +5,10 @@
  *  图片放大后被侧栏盖住的部分会进行高斯虚化渲染并透出在毛玻璃之后。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { NDropdown, NConfigProvider } from 'naive-ui'
+import TabBar from '@/components/TabBar.vue'
 import TopMenuBar from '@/components/TopMenuBar.vue'
 import Viewport from '@/components/Viewport.vue'
+import VideoBar from '@/components/VideoBar.vue'
 import Filmstrip from '@/components/Filmstrip.vue'
 import Histogram from '@/components/Histogram.vue'
 import SliderRow from '@/components/SliderRow.vue'
@@ -15,6 +17,7 @@ import CurveEditor from '@/components/CurveEditor.vue'
 import GradingPanel from '@/components/GradingPanel.vue'
 import PickerPanel from '@/components/PickerPanel.vue'
 import MaskPanel from '@/components/MaskPanel.vue'
+import DenoisePanel from '@/components/DenoisePanel.vue'
 import StampPanel from '@/components/StampPanel.vue'
 import HistoryPanel from '@/components/HistoryPanel.vue'
 import FilterPanel from '@/components/FilterPanel.vue'
@@ -25,14 +28,15 @@ import PreferencesModal from '@/components/PreferencesModal.vue'
 import Icon from '@/components/Icon'
 import { HINT } from '@/lib/hints'
 import { t, tx } from '@/lib/i18n'
-import { naiveTheme, naiveThemeOverrides, themeId } from '@/lib/theme'
+import { isGlassTheme, naiveTheme, naiveThemeOverrides } from '@/lib/theme'
 import {
   useEditor, resetAll, notifyChanged, notifyCommitted,
   saveBrowser, cancelPick, deletePicker,
   targetAdj, setComparing, cancelCrop, applyCrop,
   exitMaskEdit, toggleMaskOverlay, maskOverlayVisible, setActiveTab,
   confirmPolygonMask, cancelPolygonDrawing, undoPolygonPoint,
-  openFiles, openPaths,
+  openFiles, openPaths, openVideoFiles, openVideoPaths,
+  createWorkspaceTab, clearToast, showToast,
   initLibrary, initAiConfig,
   rotateLinearMask, activeMaskShape, refreshLocalAI,
   undoHistory, redoHistory,
@@ -44,6 +48,7 @@ const SIDEBAR_WIDTH = 348
 
 const store = useEditor()
 const fileInput = ref<HTMLInputElement | null>(null)
+const videoInput = ref<HTMLInputElement | null>(null)
 const sideBodyEl = ref<HTMLDivElement | null>(null)
 const secLightSliders = ref<HTMLElement | null>(null)
 const secLightCurve = ref<HTMLElement | null>(null)
@@ -60,15 +65,25 @@ const sections = reactive({
   colorGrading: true,
 })
 
-// ---- 右侧面板 Tab（7 组：光线/颜色/蒙版/效果/滤镜/图章/历史）----
+// ---- 右侧面板 Tab（8 组：光线/颜色/蒙版/降噪/效果/滤镜/图章/历史）----
 type TabKey = EditorTab
-const TABS = computed<{ key: TabKey; label: string }[]>(() => [
+const TABS = computed<{ key: TabKey; label: string; disabled?: boolean; title?: string }[]>(() => [
   { key: 'light', label: tx('光线', 'Light') },
   { key: 'color', label: tx('颜色', 'Color') },
-  { key: 'mask', label: t('tab.mask') },
+  {
+    key: 'mask',
+    label: t('tab.mask'),
+    disabled: store.mediaType === 'video',
+    title: store.mediaType === 'video' ? tx('视频编辑时蒙版不可用', 'Masks disabled for video') : undefined,
+  },
+  { key: 'denoise', label: t('tab.denoise') },
   { key: 'effects', label: tx('效果', 'Effects') },
   { key: 'filter', label: t('tab.filters') },
-  { key: 'stamp', label: t('app.stamp') },
+  {
+    key: 'stamp',
+    label: t('app.stamp'),
+    disabled: store.mediaType === 'video',
+  },
   { key: 'history', label: t('tab.history') },
 ])
 const tab = computed<TabKey>({
@@ -97,10 +112,8 @@ watch(() => store.sidebarSectionSeq, () => {
   })
 })
 
-// 毛玻璃效果增强：仅深色玻璃 / 浅色玻璃主题且开启选项时，侧栏覆盖在视口右侧上方
-const enhancedGlassOverlay = computed(() =>
-  store.enhancedGlass && (themeId.value === 'light' || themeId.value === 'dark'),
-)
+// 毛玻璃效果增强：仅毛玻璃外观且开启选项时，侧栏覆盖在视口右侧上方
+const enhancedGlassOverlay = computed(() => store.enhancedGlass && isGlassTheme.value)
 const overlaySidebarWidth = computed(() => (enhancedGlassOverlay.value ? SIDEBAR_WIDTH : 0))
 
 // ---- 面板目标（选中蒙版 → 局部参数）----
@@ -111,10 +124,19 @@ const maskName = computed(() => {
   return i === null ? '' : store.adjustments.masks[i]?.name || t('tab.mask')
 })
 
-// ---- 打开 / 保存 / 另存为 ----
+// ---- 打开照片 / 导入视频 / 保存 / 另存为 ----
 const lastSavedPaths = new Map<number, string>()
 
 function onOpenClick(): void {
+  if (store.mediaType === 'video') {
+    const msg = tx(
+      '当前标签页已导入视频，不能再导入照片。请点击上方「+」新建标签页后导入。',
+      'Videos are loaded in this tab. Click "+" above to open a new tab for photos.',
+    )
+    store.status = msg
+    showToast(msg, 'warn', 3600)
+    return
+  }
   if (native) {
     void openDesktop().then((paths) => {
       if (!paths || !paths.length) return
@@ -126,6 +148,29 @@ function onOpenClick(): void {
     fileInput.value?.click()
   }
 }
+
+function onOpenVideoClick(): void {
+  if (store.mediaType === 'photo') {
+    const msg = tx(
+      '当前标签页已导入照片，不能再导入视频。请点击上方「+」新建标签页后导入。',
+      'Photos are loaded in this tab. Click "+" above to open a new tab for videos.',
+    )
+    store.status = msg
+    showToast(msg, 'warn', 3600)
+    return
+  }
+  if (native?.openVideoDialog) {
+    void native.openVideoDialog().then((paths) => {
+      if (!paths || !paths.length) return
+      openVideoPaths(paths).catch((err) => {
+        store.status = `视频导入失败：${err instanceof Error ? err.message : err}`
+      })
+    })
+  } else {
+    videoInput.value?.click()
+  }
+}
+
 async function onFileChosen(e: Event): Promise<void> {
   const input = e.target as HTMLInputElement
   const files = [...(input.files ?? [])]
@@ -134,6 +179,18 @@ async function onFileChosen(e: Event): Promise<void> {
     await openFiles(files)
   } catch (err) {
     store.status = `打开失败：${err instanceof Error ? err.message : err}`
+  }
+  input.value = ''
+}
+
+async function onVideoChosen(e: Event): Promise<void> {
+  const input = e.target as HTMLInputElement
+  const files = [...(input.files ?? [])]
+  if (!files.length) return
+  try {
+    await openVideoFiles(files)
+  } catch (err) {
+    store.status = `视频导入失败：${err instanceof Error ? err.message : err}`
   }
   input.value = ''
 }
@@ -237,6 +294,9 @@ function onKey(e: KeyboardEvent): void {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
     e.preventDefault(); onOpenClick(); return
   }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't' && !store.aiChatOpen) {
+    e.preventDefault(); void createWorkspaceTab(); return
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault()
     if (e.shiftKey) void onSavePick('png')
@@ -318,13 +378,27 @@ onBeforeUnmount(() => {
     >
       <input ref="fileInput" type="file" accept="image/*,.dng,.cr2,.cr3,.nef,.arw,.rw2,.raf,.orf" hidden multiple
              @change="onFileChosen" />
+      <input ref="videoInput" type="file" accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v,.flv,.wmv" hidden multiple
+             @change="onVideoChosen" />
 
-      <!-- macOS 风格顶栏菜单（仅保留 应用 / 文件 / 视图 / 图片调整 / AI功能） -->
+      <!-- 顶栏上方多标签页条（互相独立不打扰） -->
+      <TabBar />
+
+      <!-- macOS 风格顶栏菜单（应用 / 文件 / 视图 / 图片调整 / AI功能） -->
       <TopMenuBar
         @open="onOpenClick"
+        @open-video="onOpenVideoClick"
         @save="onSaveDirect"
         @save-as="onSavePick"
       />
+
+      <!-- 浮层提示条（取色无效 / 照片视频互斥 / 视频操作状态等） -->
+      <div v-if="store.toastMessage" class="toast-banner" :class="store.toastKind" role="alert" @click="clearToast">
+        <span>{{ store.toastMessage }}</span>
+        <button type="button" class="toast-x" @click.stop="clearToast">
+          <Icon name="close" :size="11" />
+        </button>
+      </div>
 
       <!-- 裁剪条 -->
       <div v-if="cropActive" class="subbar">
@@ -348,6 +422,9 @@ onBeforeUnmount(() => {
       <div class="body">
         <div class="stage">
           <Viewport :sidebar-overlay-width="overlaySidebarWidth" />
+          <div v-if="store.mediaType === 'video'" class="videobar-wrap" :style="{ paddingRight: `${overlaySidebarWidth}px` }">
+            <VideoBar />
+          </div>
           <div class="filmstrip-wrap" :style="{ paddingRight: `${overlaySidebarWidth}px` }">
             <Filmstrip />
           </div>
@@ -363,8 +440,10 @@ onBeforeUnmount(() => {
               v-for="item in TABS"
               :key="item.key"
               class="tab"
-              :class="{ on: tab === item.key }"
-              @click="tab = item.key"
+              :class="{ on: tab === item.key, disabled: item.disabled }"
+              :disabled="item.disabled"
+              :title="item.title"
+              @click="!item.disabled && (tab = item.key)"
             >{{ item.label }}</button>
           </nav>
 
@@ -468,19 +547,20 @@ onBeforeUnmount(() => {
                 </section>
               </div>
 
-              <!-- 蒙版（单列） -->
+              <!-- 蒙版（视频编辑时不可用） -->
               <MaskPanel v-else-if="tab === 'mask'" />
+
+              <!-- 图片降噪（降噪 / 降噪-杂色 / 增加噪点，支持 GPU 运算） -->
+              <DenoisePanel v-else-if="tab === 'denoise'" />
 
               <div v-else-if="tab === 'effects'" class="stack">
                 <SliderRow :label="t('param.clarity')" :hint="HINT.clarity" :min="-100" :max="100" v-model="target.clarity"
-                           @input="notifyChanged()" @release="notifyCommitted()" />
-                <SliderRow :label="t('param.denoise')" :hint="HINT.denoise" :min="0" :max="100" v-model="target.denoise"
                            @input="notifyChanged()" @release="notifyCommitted()" />
                 <SliderRow :label="t('param.sharpness')" :hint="HINT.sharpen" :min="0" :max="100" v-model="target.sharpen"
                            @input="notifyChanged()" @release="notifyCommitted()" />
                 <SliderRow :label="t('param.dehaze')" :hint="HINT.dehaze" :min="-100" :max="100" v-model="target.dehaze"
                            @input="notifyChanged()" @release="notifyCommitted()" />
-                <p class="pane-tip">{{ tx('降噪分亮/色两路：色度重滤去色斑，亮度轻滤保纹理。', 'Split chroma & luma noise reduction preserves fine textures while removing color blotches.') }}</p>
+                <p class="pane-tip">{{ tx('清晰度、锐度与去朦胧用于增强局部反差与层次；黑白/杂色降噪与颗粒位于「降噪」面板。', 'Clarity, sharpen & dehaze refine local contrast; luminance/color denoise and grain live in the Denoise tab.') }}</p>
               </div>
 
               <FilterPanel v-else-if="tab === 'filter'" />
@@ -509,8 +589,10 @@ onBeforeUnmount(() => {
       <!-- 拖放遮罩 -->
       <div v-if="dragOver" class="dropzone">
         <div class="dropzone-inner">
-          <Icon name="image" :size="30" :stroke="1.2" />
-          <span>{{ tx('松开以打开照片', 'Drop to open photos') }}</span>
+          <Icon :name="store.mediaType === 'video' ? 'film' : 'image'" :size="30" :stroke="1.2" />
+          <span>{{ store.mediaType === 'video'
+            ? tx('松开以导入视频片段', 'Drop to import video clips')
+            : tx('松开以导入照片或视频', 'Drop to open photos or videos') }}</span>
         </div>
       </div>
     </div>
@@ -555,6 +637,70 @@ onBeforeUnmount(() => {
     radial-gradient(520px 120px at 50% 100%, rgba(29, 78, 216, 0.28), transparent 72%),
     #000000;
 }
+:global(:root[data-theme="dream-dark"]) .app {
+  background:
+    radial-gradient(580px 200px at 12% 0%, rgba(56, 189, 248, 0.34), transparent 72%),
+    radial-gradient(600px 240px at 52% 0%, rgba(244, 114, 182, 0.30), transparent 72%),
+    radial-gradient(520px 280px at 92% 10%, rgba(236, 72, 153, 0.36), transparent 72%),
+    radial-gradient(460px 360px at 92% 64%, rgba(56, 189, 248, 0.30), transparent 72%),
+    radial-gradient(540px 160px at 45% 100%, rgba(244, 114, 182, 0.24), transparent 72%),
+    #0e0c1f;
+}
+:global(:root[data-theme="dream-light"]) .app {
+  background:
+    radial-gradient(580px 200px at 14% 0%, rgba(125, 211, 252, 0.44), transparent 72%),
+    radial-gradient(620px 220px at 56% 0%, rgba(249, 168, 212, 0.42), transparent 72%),
+    radial-gradient(540px 260px at 92% 12%, rgba(244, 114, 182, 0.34), transparent 72%),
+    radial-gradient(460px 360px at 92% 66%, rgba(125, 211, 252, 0.36), transparent 72%),
+    radial-gradient(540px 160px at 48% 100%, rgba(249, 168, 212, 0.34), transparent 72%),
+    #fdf6fc;
+}
+
+.toast-banner {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, 90vw);
+  padding: 8px 12px 8px 14px;
+  border-radius: 10px;
+  background: var(--glass-popover);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--accent-line);
+  box-shadow: var(--glass-modal-shadow);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  animation: slide-down 0.16s var(--ease);
+}
+.toast-banner.warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--warn);
+}
+.toast-banner.error {
+  border-color: rgba(248, 113, 113, 0.6);
+  color: var(--danger);
+}
+.toast-x {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: currentColor;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.toast-x:hover { opacity: 1; }
 
 .pulse {
   width: 6px;
@@ -608,6 +754,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 .stage > :first-child { flex: 1; min-height: 0; }
+.videobar-wrap,
 .filmstrip-wrap {
   flex: none;
   min-width: 0;
@@ -641,6 +788,12 @@ onBeforeUnmount(() => {
 :global(:root[data-theme="light"]) .side.overlay-glass {
   background: rgba(218, 238, 255, 0.46);
 }
+:global(:root[data-theme="dream-dark"]) .side.overlay-glass {
+  background: rgba(28, 22, 58, 0.46);
+}
+:global(:root[data-theme="dream-light"]) .side.overlay-glass {
+  background: rgba(244, 232, 254, 0.48);
+}
 
 .side-head {
   flex: none;
@@ -659,18 +812,23 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1 0 auto;
   height: 32px;
-  padding: 0 4px;
+  padding: 0 3px;
   border: 0;
   background: transparent;
   color: var(--text-3);
-  font-size: 11px;
+  font-size: 10.5px;
   letter-spacing: 0.01em;
   white-space: nowrap;
   cursor: pointer;
-  transition: color 0.14s var(--ease);
+  transition: color 0.14s var(--ease), opacity 0.14s var(--ease);
 }
-.tab:hover { color: var(--text-2); }
+.tab:hover:not(:disabled) { color: var(--text-2); }
 .tab.on { color: var(--text); font-weight: 600; }
+.tab.disabled,
+.tab:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
 .tab.on::after {
   content: "";
   position: absolute;

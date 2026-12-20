@@ -40,6 +40,8 @@ _SCALAR_FIELDS = {
     "blackwhite": (0.0, 100.0),
     "clarity": (-100.0, 100.0),
     "denoise": (0.0, 100.0),
+    "denoise_color": (0.0, 100.0),
+    "grain": (0.0, 100.0),
     "sharpen": (0.0, 100.0),
     "dehaze": (-100.0, 100.0),
 }

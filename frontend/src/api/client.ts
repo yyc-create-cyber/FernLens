@@ -8,13 +8,33 @@ const qs = new URLSearchParams(location.search)
 export const backendBase = (qs.get('backend') ?? '').replace(/\/+$/, '')
 export const authToken = qs.get('token') ?? ''
 
-export function authUrl(path: string): string {
-  const sep = path.includes('?') ? '&' : '?'
-  return backendBase + path + (authToken ? `${sep}token=${encodeURIComponent(authToken)}` : '')
+let activeClientTabId = 'default'
+export function setClientTabId(tabId: string): void {
+  activeClientTabId = (tabId || 'default').trim() || 'default'
+}
+export function getClientTabId(): string {
+  return activeClientTabId
+}
+
+export function authUrl(path: string, withTab = false): string {
+  let out = backendBase + path
+  const append = (k: string, v: string) => {
+    const sep = out.includes('?') ? '&' : '?'
+    out += `${sep}${k}=${encodeURIComponent(v)}`
+  }
+  if (authToken) append('token', authToken)
+  if (withTab) append('tab_id', activeClientTabId)
+  return out
+}
+
+function mergeTabHeader(init?: RequestInit): RequestInit {
+  const headers = new Headers(init?.headers)
+  headers.set('X-Tab-Id', activeClientTabId)
+  return { ...init, headers }
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(authUrl(path), init)
+  const res = await fetch(authUrl(path), mergeTabHeader(init))
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`
     try {
@@ -35,9 +55,62 @@ function post<T>(path: string, payload: unknown): Promise<T> {
 }
 
 // ---- 数据类型 ----
-export interface Meta { app: string; version: string; rawpy: boolean; gpu: boolean; width: number; height: number }
+export type MediaType = 'none' | 'photo' | 'video'
+
+export interface LutInfo {
+  name: string
+  size: number
+  enabled: boolean
+  strength: number
+}
+
+export interface VideoItem {
+  id: number
+  name: string
+  width: number
+  height: number
+  fps: number
+  frame_count: number
+  duration: number
+  trim_start: number
+  trim_end: number
+  current_time: number
+  serial: number
+  current: boolean
+}
+
+export interface VideoExportStatus {
+  job_id: string
+  status: 'running' | 'done' | 'error'
+  progress: number
+  done_frames: number
+  total_frames: number
+  error: string
+  filename: string
+  output_path: string
+}
+
+export interface Meta {
+  app: string
+  version: string
+  rawpy: boolean
+  gpu: boolean
+  gpu_device?: string
+  ffmpeg?: boolean
+  media_type?: MediaType
+  lut?: LutInfo | null
+  width: number
+  height: number
+}
 export interface HistData { master: number[]; red: number[]; green: number[]; blue: number[] }
-export interface PickResult { r: number; g: number; b: number; hue: number }
+export interface PickResult {
+  r: number
+  g: number
+  b: number
+  hue: number
+  valid?: boolean
+  invalid_reason?: 'black' | 'white' | ''
+}
 export type RectNorm = [number, number, number, number]
 
 /** 打开结果（单图入列并选中）。 */
@@ -56,7 +129,7 @@ export const getDefaults = () => req<{ adjustments: Adjustments }>('/api/default
 export async function openUpload(file: File): Promise<OpenResult> {
   const fd = new FormData()
   fd.append('file', file)
-  const res = await fetch(authUrl('/api/open-upload'), { method: 'POST', body: fd })
+  const res = await fetch(authUrl('/api/open-upload'), mergeTabHeader({ method: 'POST', body: fd }))
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`
     try { detail = (await res.json()).detail ?? detail } catch { /* ignore */ }
@@ -69,17 +142,134 @@ export async function openUpload(file: File): Promise<OpenResult> {
 export const openPath = (path: string) => post<OpenResult>('/api/open', { path })
 
 // ---- 多图图库 ----
-export const getLibrary = () => req<{ images: LibraryItem[] }>('/api/library')
+export const getLibrary = () => req<{ images: LibraryItem[]; media_type?: MediaType }>('/api/library')
 export const selectLibrary = (id: number) =>
   post<{ id: number; name: string; width: number; height: number; serial: number; dof?: DofParams | null }>(
     '/api/library/select', { id })
 export const removeLibrary = (id: number) =>
-  post<{ images: LibraryItem[] }>('/api/library/remove', { id })
+  post<{ images: LibraryItem[]; media_type?: MediaType }>('/api/library/remove', { id })
 export const thumbUrl = (id: number, serial: number) => {
-  const base = authUrl(`/api/library/${id}/thumb`)
+  const base = authUrl(`/api/library/${id}/thumb`, true)
   return base + (base.includes('?') ? '&' : '?') + `v=${serial}`
 }
-export const originalUrl = (id: number) => authUrl(`/api/library/${id}/original`)
+export const originalUrl = (id: number) => authUrl(`/api/library/${id}/original`, true)
+
+// ---- 多标签页管理 ----
+export const selectTabApi = (tab_id: string) =>
+  post<{
+    tab_id: string
+    media_type: MediaType
+    images: LibraryItem[]
+    videos: VideoItem[]
+    current_video: VideoItem | null
+    lut: LutInfo | null
+  }>('/api/tabs/select', { tab_id })
+
+export const closeTabApi = (tab_id: string) =>
+  post<{ ok: boolean }>('/api/tabs/close', { tab_id })
+
+// ---- 视频导入 / 预览 / 截切 / 合并 / LUT 烧入 ----
+export async function openVideoUpload(file: File): Promise<{
+  video: VideoItem
+  videos: VideoItem[]
+  media_type: MediaType
+  lut: LutInfo | null
+}> {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await fetch(authUrl('/api/video/open-upload'), mergeTabHeader({ method: 'POST', body: fd }))
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`
+    try { detail = (await res.json()).detail ?? detail } catch { /* ignore */ }
+    throw new Error(detail)
+  }
+  return res.json()
+}
+
+export const openVideoPath = (path: string) =>
+  post<{ video: VideoItem; videos: VideoItem[]; media_type: MediaType; lut: LutInfo | null }>(
+    '/api/video/open', { path })
+
+export const getVideoLibrary = () =>
+  req<{ videos: VideoItem[]; current: VideoItem | null; media_type: MediaType; lut: LutInfo | null; ffmpeg?: boolean }>(
+    '/api/video/library')
+
+export const selectVideoApi = (id: number, time?: number) =>
+  post<{ video: VideoItem; videos: VideoItem[]; time: number; serial: number }>(
+    '/api/video/select', { id, time })
+
+export const removeVideoApi = (id: number) =>
+  post<{ videos: VideoItem[]; current: VideoItem | null; media_type: MediaType }>(
+    '/api/video/remove', { id })
+
+export const seekVideoApi = (time: number) =>
+  post<{ time: number; frame_index: number; serial: number; width: number; height: number }>(
+    '/api/video/seek', { time })
+
+export const setVideoTrimApi = (id: number | null, start: number, end: number) =>
+  post<{ video: VideoItem; videos: VideoItem[] }>('/api/video/set-trim', { id, start, end })
+
+export const trimVideoApi = (id: number | null, start: number, end: number, replace = false, name = '') =>
+  post<{ video: VideoItem; videos: VideoItem[] }>('/api/video/trim', { id, start, end, replace, name })
+
+export const mergeVideosApi = (ids: number[], name = '') =>
+  post<{ video: VideoItem; videos: VideoItem[] }>('/api/video/merge', { ids, name })
+
+export const videoThumbUrl = (id: number, serial: number) => {
+  const base = authUrl(`/api/video/${id}/thumb`, true)
+  return base + (base.includes('?') ? '&' : '?') + `v=${serial}`
+}
+
+export async function uploadLutApi(file: File): Promise<{ lut: LutInfo }> {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await fetch(authUrl('/api/lut/upload'), mergeTabHeader({ method: 'POST', body: fd }))
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`
+    try { detail = (await res.json()).detail ?? detail } catch { /* ignore */ }
+    throw new Error(detail)
+  }
+  return res.json()
+}
+
+export const configLutApi = (opts: { enabled?: boolean; strength?: number }) =>
+  post<{ lut: LutInfo | null }>('/api/lut/config', opts)
+
+export const clearLutApi = () => post<{ lut: null }>('/api/lut/clear', {})
+
+export async function exportLutCubeApi(adjustments: Adjustments, size = 33, title = 'FernLens Grade'): Promise<void> {
+  const res = await fetch(authUrl('/api/lut/export'), mergeTabHeader({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ adjustments, size, title }),
+  }))
+  if (!res.ok) {
+    let detail = `${res.status}`
+    try { detail = (await res.json()).detail ?? detail } catch { /* ignore */ }
+    throw new Error(detail)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${title.replace(/[\\/:*?"<>|]+/g, '_') || 'fernlens-grade'}.cube`
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}
+
+export const startVideoExportApi = (payload: {
+  video_ids?: number[]
+  adjustments: Adjustments
+  use_lut?: boolean
+  lut_strength?: number
+  output_path?: string
+}) => post<VideoExportStatus>('/api/video/export', payload)
+
+export const videoExportStatusApi = (jobId: string) =>
+  req<VideoExportStatus>(`/api/video/export/status/${encodeURIComponent(jobId)}`)
+
+export const videoExportDownloadUrl = (jobId: string) =>
+  authUrl(`/api/video/export/download/${encodeURIComponent(jobId)}`)
 
 /** Electron 模式：服务端渲染后直写磁盘（urgent 槽位）。 */
 export const saveToPath = (path: string, adjustments: Adjustments) =>
@@ -98,11 +288,11 @@ export async function renderDownload(adjustments: Adjustments, format: string, f
 
 /** 渲染整幅并返回字节（Electron 原生保存与浏览器下载共用）。 */
 export async function renderBytes(adjustments: Adjustments, format: string): Promise<ArrayBuffer> {
-  const res = await fetch(authUrl('/api/render'), {
+  const res = await fetch(authUrl('/api/render'), mergeTabHeader({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ adjustments, format }),
-  })
+  }))
   if (!res.ok) {
     let detail = `${res.status}`
     try { detail = (await res.json()).detail ?? detail } catch { /* ignore */ }
@@ -114,7 +304,9 @@ export async function renderBytes(adjustments: Adjustments, format: string): Pro
 // ---- Electron 原生桥（desktop/preload.cjs 注入；浏览器里不存在）----
 export interface NativeBridge {
   openImageDialog: () => Promise<string[] | null>
+  openVideoDialog?: () => Promise<string[] | null>
   saveImageDialog: (defaultName: string) => Promise<string | null>
+  saveVideoDialog?: (defaultName: string) => Promise<string | null>
   writeFile: (filePath: string, bytes: Uint8Array) => Promise<boolean>
   openExternal?: (url: string) => Promise<boolean>
 }
@@ -768,7 +960,9 @@ export class RenderSocket {
 
   sendRender(rid: number, kind: 'preview' | 'full', adjustments: unknown, edge = 0): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'render', rid, kind, edge, adjustments }))
+      this.ws.send(JSON.stringify({
+        type: 'render', rid, kind, edge, adjustments, tab_id: activeClientTabId,
+      }))
     }
   }
 

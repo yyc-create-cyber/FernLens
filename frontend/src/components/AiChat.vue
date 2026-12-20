@@ -187,7 +187,7 @@ function buildUnifiedSystemPrompt(): string {
     ].join('')
   }
   const current = JSON.stringify({ ...store.adjustments, masks: undefined })
-  const maskPromptLines = allowMaskControl.value
+  const maskPromptLines = (allowMaskControl.value && store.mediaType !== 'video')
     ? [
         'masks（可选数组，用于局部修图与控制蒙版，最多 3 个；仅在需要局部区域分离或用户要求控制蒙版时输出）：',
         '- 新建像素级 AI 语义蒙版：{"action":"add","kind":"ai","ai_target":"subject"|"person"|"background"|"sky"|"depth_near"|"depth_far","name":"名称","invert":false,"feather":0,"adj":{局部参数}}',
@@ -292,7 +292,7 @@ async function runUnifiedChat(text: string): Promise<void> {
   const adj = (candidate && typeof candidate === 'object' && !Array.isArray(candidate))
     ? candidate as Record<string, unknown>
     : parsed
-  const rawMasks = allowMaskControl.value
+  const rawMasks = (allowMaskControl.value && store.mediaType !== 'video')
     ? (Array.isArray(parsed.masks) ? parsed.masks : (Array.isArray(adj.masks) ? adj.masks : []))
     : []
 
@@ -556,6 +556,12 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <!-- 视频素材小字提示 -->
+    <div v-if="store.mediaType === 'video'" class="ac-video-note">
+      <Icon name="film" :size="11" />
+      <span>{{ tx('当前素材为视频，请确认模型支持视频输入', 'Current media is a video. Please confirm your model supports video input.') }}</span>
+    </div>
+
     <!-- 双分页胶囊栏（对话与调整 / AI 生图） -->
     <div class="ac-tab-wrap">
       <div class="ac-tabs">
@@ -687,9 +693,14 @@ onBeforeUnmount(() => {
             <span>{{ tx('允许自动调整参数', 'Auto-apply edits') }}</span>
             <NSwitch v-model:value="allowAutoAdjust" size="small" />
           </label>
-          <label class="pop-toggle-row" :class="{ disabled: !allowAutoAdjust }">
+          <label class="pop-toggle-row" :class="{ disabled: !allowAutoAdjust || store.mediaType === 'video' }">
             <span>{{ tx('允许控制局部蒙版', 'Control local masks') }}</span>
-            <NSwitch v-model:value="allowMaskControl" :disabled="!allowAutoAdjust" size="small" />
+            <NSwitch
+              :value="store.mediaType === 'video' ? false : allowMaskControl"
+              :disabled="!allowAutoAdjust || store.mediaType === 'video'"
+              size="small"
+              @update:value="(v: boolean) => allowMaskControl = v"
+            />
           </label>
         </div>
       </div>
@@ -764,7 +775,7 @@ onBeforeUnmount(() => {
 .ai-chat {
   position: fixed;
   right: 14px;
-  top: 42px;
+  top: 72px;
   bottom: 36px;
   z-index: 30;
   width: 396px;
@@ -788,6 +799,20 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   height: 44px;
   padding: 0 12px 0 14px;
+}
+.ac-video-note {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.32);
+  color: var(--warn);
+  font-size: 10.5px;
+  line-height: 1.4;
 }
 .ac-title {
   display: flex;

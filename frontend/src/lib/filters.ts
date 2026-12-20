@@ -9,7 +9,7 @@ import { CURVE_CHANNELS, GRADING_RANGES, TONE_FIELDS, defaultCurves, defaultWhee
 
 /** 滤镜覆盖的全部全局字段 = TONE_FIELDS（11 个）+ 效果四件套。 */
 export const LOOK_FIELDS = [
-  ...TONE_FIELDS, 'clarity', 'denoise', 'sharpen', 'dehaze',
+  ...TONE_FIELDS, 'clarity', 'denoise', 'denoise_color', 'grain', 'sharpen', 'dehaze',
 ] as const
 export type LookField = (typeof LOOK_FIELDS)[number]
 
@@ -38,7 +38,7 @@ const RANGE: Record<LookField, [number, number]> = {
   exposure: [-5, 5], contrast: [-100, 100], highlights: [-100, 100], shadows: [-100, 100],
   whites: [-100, 100], blacks: [-100, 100],
   saturation: [-100, 100], vibrance: [-100, 100], blackwhite: [0, 100],
-  clarity: [-100, 100], denoise: [0, 100], sharpen: [0, 100], dehaze: [-100, 100],
+  clarity: [-100, 100], denoise: [0, 100], denoise_color: [0, 100], grain: [0, 100], sharpen: [0, 100], dehaze: [-100, 100],
 }
 
 function clamp(v: number, lo: number, hi: number): number {

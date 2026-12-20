@@ -84,7 +84,12 @@ function toggleActiveInvert(v: boolean): void {
 </script>
 
 <template>
-  <div class="mask-panel">
+  <div v-if="store.mediaType === 'video'" class="mask-disabled">
+    <Icon name="film" :size="20" />
+    <p>{{ tx('视频编辑时蒙版不可用', 'Masks are unavailable in video mode') }}</p>
+    <span>{{ tx('如需使用局部蒙版，请点击上方「+」新建标签页并导入照片。', 'Open a new tab (+) and import a photo to use local masks.') }}</span>
+  </div>
+  <div v-else class="mask-panel">
     <div class="block">
       <div class="block-title">{{ t('mask.aiTitle') }}</div>
       <div class="grid2">
@@ -399,6 +404,27 @@ function toggleActiveInvert(v: boolean): void {
 </template>
 
 <style scoped>
+.mask-disabled {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 36px 14px;
+  border-radius: var(--r-2);
+  background: var(--surface-1);
+  color: var(--text-3);
+  text-align: center;
+}
+.mask-disabled p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.mask-disabled span {
+  font-size: 11px;
+  line-height: 1.5;
+}
 .mask-panel { display: flex; flex-direction: column; gap: 12px; }
 .block { display: flex; flex-direction: column; gap: 6px; }
 .block-title {

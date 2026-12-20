@@ -17,6 +17,7 @@ import CurveEditor from '@/components/CurveEditor.vue'
 import GradingPanel from '@/components/GradingPanel.vue'
 import PickerPanel from '@/components/PickerPanel.vue'
 import MaskPanel from '@/components/MaskPanel.vue'
+import CropPanel from '@/components/CropPanel.vue'
 import DenoisePanel from '@/components/DenoisePanel.vue'
 import StampPanel from '@/components/StampPanel.vue'
 import HistoryPanel from '@/components/HistoryPanel.vue'
@@ -32,7 +33,8 @@ import { isGlassTheme, naiveTheme, naiveThemeOverrides } from '@/lib/theme'
 import {
   useEditor, resetAll, notifyChanged, notifyCommitted,
   saveBrowser, cancelPick, deletePicker,
-  targetAdj, setComparing, cancelCrop, applyCrop,
+  targetAdj, setComparing, enterCrop, cancelCrop, applyCrop,
+  resetCropBox, setCropAspect, rotate90, flipImage,
   exitMaskEdit, toggleMaskOverlay, maskOverlayVisible, setActiveTab,
   confirmPolygonMask, cancelPolygonDrawing, undoPolygonPoint,
   openFiles, openPaths, openVideoFiles, openVideoPaths,
@@ -65,11 +67,17 @@ const sections = reactive({
   colorGrading: true,
 })
 
-// ---- 右侧面板 Tab（8 组：光线/颜色/蒙版/降噪/效果/滤镜/图章/历史）----
+// ---- 右侧面板 Tab（9 组：光线/颜色/裁剪/蒙版/降噪/效果/滤镜/图章/历史）----
 type TabKey = EditorTab
 const TABS = computed<{ key: TabKey; label: string; disabled?: boolean; title?: string }[]>(() => [
   { key: 'light', label: tx('光线', 'Light') },
   { key: 'color', label: tx('颜色', 'Color') },
+  {
+    key: 'crop',
+    label: t('tab.crop'),
+    disabled: store.mediaType === 'video',
+    title: store.mediaType === 'video' ? tx('视频编辑时裁剪与旋转不可用', 'Crop & Rotate disabled for video') : undefined,
+  },
   {
     key: 'mask',
     label: t('tab.mask'),
@@ -81,7 +89,7 @@ const TABS = computed<{ key: TabKey; label: string; disabled?: boolean; title?: 
   { key: 'filter', label: t('tab.filters') },
   {
     key: 'stamp',
-    label: t('app.stamp'),
+    label: t('tab.stamp'),
     disabled: store.mediaType === 'video',
   },
   { key: 'history', label: t('tab.history') },
@@ -252,7 +260,8 @@ const aspectOptions = computed(() => [
   { label: t('crop.ratioOrig'), key: 'orig' },
   { label: '1:1', key: '1:1' }, { label: '3:2', key: '3:2' },
   { label: '4:3', key: '4:3' }, { label: '16:9', key: '16:9' },
-  { label: '2:3', key: '3:2:t' }, { label: '9:16', key: '16:9:t' },
+  { label: '2:3', key: '3:2:t' }, { label: '3:4', key: '4:3:t' },
+  { label: '9:16', key: '16:9:t' },
 ])
 const aspectLabel = computed(() =>
   aspectOptions.value.find(o => o.key === store.cropAspect)?.label ?? t('crop.ratioFree'))
@@ -336,6 +345,14 @@ function onKey(e: KeyboardEvent): void {
     if (stampActive.value) { exitStamp(); return }
     if (store.editMode === 'mask') { exitMaskEdit(); return }
   }
+  if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (store.loaded && store.mediaType !== 'video') {
+      e.preventDefault()
+      if (cropActive.value) cancelCrop()
+      else enterCrop()
+    }
+    return
+  }
   if ((e.key === 'o' || e.key === 'O') && !e.ctrlKey && !e.metaKey) {
     if (store.editMode === 'mask') toggleMaskOverlay()
   }
@@ -400,20 +417,33 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- 裁剪条 -->
+      <!-- 裁剪与旋转条 -->
       <div v-if="cropActive" class="subbar">
+        <button class="btn outline" :disabled="store.cropPending" :title="t('crop.rotateL')" @click="rotate90(false)">
+          <Icon name="rotateL" :size="13" /> {{ tx('左转', '90° L') }}
+        </button>
+        <button class="btn outline" :disabled="store.cropPending" :title="t('crop.rotateR')" @click="rotate90(true)">
+          <Icon name="rotateR" :size="13" /> {{ tx('右转', '90° R') }}
+        </button>
+        <button class="btn icon outline" :disabled="store.cropPending" :title="t('crop.flipH')" @click="flipImage(true)">
+          <Icon name="flipH" :size="13" />
+        </button>
+        <button class="btn icon outline" :disabled="store.cropPending" :title="t('crop.flipV')" @click="flipImage(false)">
+          <Icon name="flipV" :size="13" />
+        </button>
         <NDropdown :options="aspectOptions" trigger="click"
-                   @select="(k: string) => store.cropAspect = k">
+                   @select="(k: string) => setCropAspect(k)">
           <button class="btn outline">{{ t('crop.ratio') }} · {{ aspectLabel }} <Icon name="chevron" :size="12" /></button>
         </NDropdown>
         <div class="sub-slider">
           <MiniSlider :label="t('crop.angle')" :hint="HINT.cropAngle" :value="store.cropAngle"
                       :min="-45" :max="45" :step="0.1"
                       :decimals="1" suffix="°" :label-width="52"
-                      @update:value="(v: number) => { store.cropAngle = v; notifyChanged() }" />
+                      @update:value="(v: number) => { store.cropAngle = v }" />
         </div>
         <span class="grow" />
         <span class="sub-hint"><span class="kbd">Enter</span> {{ t('crop.apply') }} · <span class="kbd">Esc</span> {{ t('crop.done') }}</span>
+        <button class="btn" :disabled="store.cropPending" @click="resetCropBox">{{ t('crop.reset') }}</button>
         <button class="btn solid" :disabled="store.cropPending" @click="applyCrop">{{ t('crop.apply') }}</button>
         <button class="btn" @click="cancelCrop">{{ t('crop.done') }}</button>
       </div>
@@ -547,6 +577,9 @@ onBeforeUnmount(() => {
                 </section>
               </div>
 
+              <!-- 裁剪与旋转（视频编辑时不可用） -->
+              <CropPanel v-else-if="tab === 'crop'" />
+
               <!-- 蒙版（视频编辑时不可用） -->
               <MaskPanel v-else-if="tab === 'mask'" />
 
@@ -617,7 +650,7 @@ onBeforeUnmount(() => {
 }
 
 /* Rich ambient blue-cyan layer behind the frosted-glass topbar, sidebar & statusbar */
-:global(:root[data-theme="light"]) .app {
+:global(:root[data-theme="glass-light"]) .app {
   background:
     radial-gradient(560px 140px at 14% 0%, rgba(56, 189, 248, 0.38), transparent 70%),
     radial-gradient(620px 160px at 56% 0%, rgba(125, 211, 252, 0.32), transparent 72%),
@@ -627,7 +660,7 @@ onBeforeUnmount(() => {
     radial-gradient(520px 120px at 50% 100%, rgba(147, 197, 253, 0.28), transparent 72%),
     #ffffff;
 }
-:global(:root[data-theme="dark"]) .app {
+:global(:root[data-theme="glass-dark"]) .app {
   background:
     radial-gradient(560px 140px at 14% 0%, rgba(37, 99, 235, 0.42), transparent 70%),
     radial-gradient(620px 160px at 56% 0%, rgba(14, 165, 233, 0.30), transparent 72%),
@@ -782,23 +815,28 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(28px) saturate(1.85);
   -webkit-backdrop-filter: blur(28px) saturate(1.85);
 }
-:global(:root[data-theme="dark"]) .side.overlay-glass {
+:global(:root[data-theme="glass-dark"]) .side.overlay-glass {
   background: rgba(10, 26, 62, 0.44);
 }
-:global(:root[data-theme="light"]) .side.overlay-glass {
+:global(:root[data-theme="glass-light"]) .side.overlay-glass {
   background: rgba(218, 238, 255, 0.46);
 }
 :global(:root[data-theme="dream-dark"]) .side.overlay-glass {
-  background: rgba(28, 22, 58, 0.46);
+  background: rgba(28, 22, 58, 0.42);
 }
 :global(:root[data-theme="dream-light"]) .side.overlay-glass {
-  background: rgba(244, 232, 254, 0.48);
+  background: rgba(244, 232, 254, 0.44);
 }
 
 .side-head {
   flex: none;
   padding: 12px 16px 10px;
   background: radial-gradient(120% 100% at 50% 0%, var(--accent-soft), transparent 72%);
+}
+:global(:root[data-theme="lightroom"]) .side-head,
+:global(:root[data-theme="solarized-dark"]) .side-head,
+:global(:root[data-theme="solarized-light"]) .side-head {
+  background: none;
 }
 .tabs {
   flex: none;
@@ -807,7 +845,10 @@ onBeforeUnmount(() => {
   gap: 2px;
   padding: 0 8px;
   border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.tabs::-webkit-scrollbar { display: none; }
 .tab {
   position: relative;
   flex: 1 0 auto;

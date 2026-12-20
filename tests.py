@@ -844,6 +844,20 @@ def test_geometry():
     area30 = (r30[2] - r30[0]) * (r30[3] - r30[1])
     check("拉直角度越大有效区越小", area5 > area30 > 0)
 
+    # ---- 水平 / 垂直翻转：无损 + 蒙版同步
+    for horiz in (True, False):
+        flipped = core.flip_image(rgb, horiz)
+        check(f"flip horiz={horiz} 两次还原",
+              np.array_equal(core.flip_image(flipped, horiz), rgb))
+        ms = make_masks()
+        r0 = [core.render_mask(m, rgb.shape[:2]) for m in ms]
+        ns = core.remap_masks_flip(ms, horiz, rgb.shape[:2])
+        expected = [np.fliplr(r) if horiz else np.flipud(r) for r in r0]
+        diffs = [float(np.max(np.abs(exp - core.render_mask(m, ns))))
+                 for exp, m in zip(expected, ms)]
+        check(f"flip horiz={horiz} 蒙版同步（最大差 {max(diffs):.3f}）",
+              max(diffs) < 0.2)
+
 
 def test_radial_shape():
     """径向蒙版的形状（长宽比）与旋转。"""

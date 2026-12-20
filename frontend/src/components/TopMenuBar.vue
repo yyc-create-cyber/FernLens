@@ -13,6 +13,7 @@ import {
   useEditor, aiConfigured, openAiChat, openAiSettings, openAiStudio,
   openPrefs, openSidebarSection, setEnhancedGlass, toggleBlackwhite,
   triggerZoom, createWorkspaceTab, exportBurnedVideo,
+  enterCrop, rotate90, rotate180, flipImage,
 } from '@/stores/editor'
 
 const emit = defineEmits<{
@@ -109,6 +110,69 @@ onBeforeUnmount(() => {
       </button>
 
       <div v-if="openMenu === 'app'" class="menu-popup" role="menu">
+        <div
+          class="menu-item has-sub"
+          @mouseenter="openSub = 'app-theme'"
+          @click.stop="openSub = openSub === 'app-theme' ? null : 'app-theme'"
+        >
+          <span class="mi-check" />
+          <span class="mi-label">{{ tx('应用外观', 'Appearance') }}</span>
+          <span class="mi-sub-val">{{ currentThemeMeta.name }}</span>
+          <span class="mi-arrow">›</span>
+
+          <!-- 主题弹窗：包含全部外观 + 底部深浅色调节入口（不支持的主题显示为灰色） -->
+          <div v-if="openSub === 'app-theme'" class="menu-subpopup theme-popup" role="menu" @click.stop>
+            <button
+              v-for="item in THEME_LIST"
+              :key="item.family"
+              type="button"
+              class="menu-item"
+              @click="setThemeFamily(item.family)"
+            >
+              <span class="mi-check">{{ themeFamily === item.family ? '✓' : '' }}</span>
+              <span class="mi-label">{{ item.name }}</span>
+              <span v-if="item.supportsModes" class="mi-sub-val">D/L</span>
+            </button>
+
+            <div class="menu-sep" />
+
+            <button type="button" class="menu-item" @click="runAndClose(() => openPrefs())">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('主题预览窗口…', 'Theme Preview Modal…') }}</span>
+            </button>
+
+            <div class="menu-sep" />
+
+            <!-- 底部深浅色调节入口 -->
+            <div
+              class="theme-mode-bar"
+              :class="{ disabled: !supportsModeSwitch }"
+              :title="supportsModeSwitch ? tx('切换深色/浅色模式', 'Switch Dark / Light mode') : tx('当前主题不支持深浅色切换', 'Not supported by current theme')"
+            >
+              <button
+                type="button"
+                class="tm-btn"
+                :class="{ on: supportsModeSwitch && effectiveMode === 'dark' }"
+                :disabled="!supportsModeSwitch"
+                @click="setThemeMode('dark')"
+              >
+                <Icon name="moon" :size="11" />
+                <span>{{ tx('深色', 'Dark') }}</span>
+              </button>
+              <button
+                type="button"
+                class="tm-btn"
+                :class="{ on: supportsModeSwitch && effectiveMode === 'light' }"
+                :disabled="!supportsModeSwitch"
+                @click="setThemeMode('light')"
+              >
+                <Icon name="sun" :size="11" />
+                <span>{{ tx('浅色', 'Light') }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div
           class="menu-item has-sub"
           @mouseenter="openSub = 'app-lang'"
@@ -259,69 +323,6 @@ onBeforeUnmount(() => {
       <div v-if="openMenu === 'view'" class="menu-popup" role="menu">
         <div
           class="menu-item has-sub"
-          @mouseenter="openSub = 'view-theme'"
-          @click.stop="openSub = openSub === 'view-theme' ? null : 'view-theme'"
-        >
-          <span class="mi-check" />
-          <span class="mi-label">{{ tx('应用外观', 'Appearance') }}</span>
-          <span class="mi-sub-val">{{ currentThemeMeta.name }}</span>
-          <span class="mi-arrow">›</span>
-
-          <!-- 主题弹窗：包含全部 7 款外观 + 底部深浅色调节入口（不支持的主题显示为灰色） -->
-          <div v-if="openSub === 'view-theme'" class="menu-subpopup theme-popup" role="menu" @click.stop>
-            <button
-              v-for="item in THEME_LIST"
-              :key="item.family"
-              type="button"
-              class="menu-item"
-              @click="setThemeFamily(item.family)"
-            >
-              <span class="mi-check">{{ themeFamily === item.family ? '✓' : '' }}</span>
-              <span class="mi-label">{{ item.name }}</span>
-              <span v-if="item.supportsModes" class="mi-sub-val">D/L</span>
-            </button>
-
-            <div class="menu-sep" />
-
-            <button type="button" class="menu-item" @click="runAndClose(() => openPrefs())">
-              <span class="mi-check" />
-              <span class="mi-label">{{ tx('主题预览窗口…', 'Theme Preview Modal…') }}</span>
-            </button>
-
-            <div class="menu-sep" />
-
-            <!-- 底部深浅色调节入口 -->
-            <div
-              class="theme-mode-bar"
-              :class="{ disabled: !supportsModeSwitch }"
-              :title="supportsModeSwitch ? tx('切换深色/浅色模式', 'Switch Dark / Light mode') : tx('当前主题不支持深浅色切换', 'Not supported by current theme')"
-            >
-              <button
-                type="button"
-                class="tm-btn"
-                :class="{ on: supportsModeSwitch && effectiveMode === 'dark' }"
-                :disabled="!supportsModeSwitch"
-                @click="setThemeMode('dark')"
-              >
-                <Icon name="moon" :size="11" />
-                <span>{{ tx('深色', 'Dark') }}</span>
-              </button>
-              <button
-                type="button"
-                class="tm-btn"
-                :class="{ on: supportsModeSwitch && effectiveMode === 'light' }"
-                :disabled="!supportsModeSwitch"
-                @click="setThemeMode('light')"
-              >
-                <Icon name="sun" :size="11" />
-                <span>{{ tx('浅色', 'Light') }}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div
-          class="menu-item has-sub"
           :class="{ disabled: !store.loaded }"
           @mouseenter="store.loaded && (openSub = 'view-zoom')"
           @click.stop="store.loaded && (openSub = openSub === 'view-zoom' ? null : 'view-zoom')"
@@ -374,7 +375,7 @@ onBeforeUnmount(() => {
           type="button"
           class="menu-item"
           :disabled="!isGlassTheme"
-          :title="tx('图片放大且为毛玻璃外观时，在侧栏后方显示高斯虚化处理过的被盖住图片部分', 'Show Gaussian-blurred photo area under sidebar when zoomed in (Glass themes)')"
+          :title="tx('图片放大且为 Glass 或 Dream 毛玻璃外观时，在侧栏后方显示高斯虚化处理过的被盖住图片部分', 'Show Gaussian-blurred photo area under sidebar when zoomed in (Glass & Dream themes)')"
           @click="runAndClose(() => setEnhancedGlass(!store.enhancedGlass))"
         >
           <span class="mi-check">{{ store.enhancedGlass && isGlassTheme ? '✓' : '' }}</span>
@@ -396,6 +397,55 @@ onBeforeUnmount(() => {
       </button>
 
       <div v-if="openMenu === 'adjust'" class="menu-popup" role="menu">
+        <button
+          type="button"
+          class="menu-item"
+          :disabled="!store.loaded || isVideo"
+          :title="isVideo ? tx('视频编辑时裁剪不可用', 'Crop is unavailable in video mode') : ''"
+          @click="runAndClose(() => enterCrop())"
+        >
+          <span class="mi-check">{{ store.editMode === 'crop' ? '✓' : '' }}</span>
+          <span class="mi-label">{{ tx('裁切与拉直…', 'Crop & Straighten…') }}</span>
+          <span class="mi-kbd">C</span>
+        </button>
+
+        <div
+          class="menu-item has-sub"
+          :class="{ disabled: !store.loaded || isVideo }"
+          @mouseenter="store.loaded && !isVideo && (openSub = 'adjust-rotate')"
+          @click.stop="store.loaded && !isVideo && (openSub = openSub === 'adjust-rotate' ? null : 'adjust-rotate')"
+        >
+          <span class="mi-check" />
+          <span class="mi-label">{{ tx('旋转与翻转', 'Rotate & Flip') }}</span>
+          <span class="mi-arrow">›</span>
+
+          <div v-if="store.loaded && !isVideo && openSub === 'adjust-rotate'" class="menu-subpopup" role="menu">
+            <button type="button" class="menu-item" @click="runAndClose(() => void rotate90(false))">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('向左旋转 90°', 'Rotate 90° Left') }}</span>
+            </button>
+            <button type="button" class="menu-item" @click="runAndClose(() => void rotate90(true))">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('向右旋转 90°', 'Rotate 90° Right') }}</span>
+            </button>
+            <button type="button" class="menu-item" @click="runAndClose(() => void rotate180())">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('旋转 180°', 'Rotate 180°') }}</span>
+            </button>
+            <div class="menu-sep" />
+            <button type="button" class="menu-item" @click="runAndClose(() => void flipImage(true))">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('水平翻转', 'Flip Horizontal') }}</span>
+            </button>
+            <button type="button" class="menu-item" @click="runAndClose(() => void flipImage(false))">
+              <span class="mi-check" />
+              <span class="mi-label">{{ tx('垂直翻转', 'Flip Vertical') }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-sep" />
+
         <button type="button" class="menu-item" @click="runAndClose(() => openSidebarSection('light', 'light-sliders'))">
           <span class="mi-check">{{ store.activeTab === 'light' ? '•' : '' }}</span>
           <span class="mi-label">{{ tx('光线', 'Light') }}</span>

@@ -44,10 +44,11 @@ from pydantic import BaseModel
 from core import (Adjustments, CancelledError, GRADING_RANGES, HIST_BINS,
                   MaskAdjustments, MaskOpItem, MaskState, PickerState, WheelState,
                   apply_depth_of_field, copy_patch, crop_rotate,
-                  depth_focus_preview, downscale_max_edge, hue_degrees,
+                  depth_focus_preview, downscale_max_edge, flip_image, hue_degrees,
                   is_pure_black_or_white, linear_histograms, norm_rect_px,
-                  process_linear, remap_mask_geometry, remap_masks_rot90,
-                  rgb8_to_linear_mt, rotate90, sample_patch, stamp_brush)
+                  process_linear, remap_mask_geometry, remap_masks_flip,
+                  remap_masks_rot90, rgb8_to_linear_mt, rotate90, sample_patch,
+                  stamp_brush)
 import ai_providers
 import auto
 import core
@@ -574,13 +575,26 @@ class Document:
         self._commit_geometry(new_src)
         return masks, baked
 
-    def rotate(self, clockwise: bool, masks) -> tuple:
+    def rotate(self, clockwise: bool, masks, turns: int = 1) -> tuple:
         if self.source is None:
             raise RuntimeError("未打开图像")
         base = self.active_full
-        k = 3 if clockwise else 1
+        t = int(turns) % 4
+        if t == 0:
+            return masks
+        k = (4 - t) % 4 if clockwise else t
         new_src = rotate90(base, k)
         remap_masks_rot90(masks, k, base.shape[:2])
+        self.bake_stamps()
+        self._commit_geometry(new_src)
+        return masks
+
+    def flip(self, horizontal: bool, masks) -> tuple:
+        if self.source is None:
+            raise RuntimeError("未打开图像")
+        base = self.active_full
+        new_src = flip_image(base, horizontal)
+        remap_masks_flip(masks, horizontal, base.shape[:2])
         self.bake_stamps()
         self._commit_geometry(new_src)
         return masks
@@ -1106,6 +1120,12 @@ class CropReq(BaseModel):
 
 class RotateReq(BaseModel):
     clockwise: bool = True
+    turns: int = 1
+    masks: list = []
+
+
+class FlipReq(BaseModel):
+    horizontal: bool = True
     masks: list = []
 
 
@@ -1326,7 +1346,21 @@ def api_rotate(req: RotateReq, _=Depends(_auth), tab_id: str = Depends(_tab_id))
     try:
         with _state_lock:
             masks = masks_from_dict(req.masks)
-            masks = ws.doc.rotate(req.clockwise, masks)
+            masks = ws.doc.rotate(req.clockwise, masks, turns=req.turns)
+            h, w = ws.doc.source.shape[:2]
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _sync_sources(tab_id)
+    return {"masks": masks_to_dict(masks), "width": int(w), "height": int(h)}
+
+
+@app.post("/api/geometry/flip")
+def api_flip(req: FlipReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
+    ws = _get_ws(tab_id)
+    try:
+        with _state_lock:
+            masks = masks_from_dict(req.masks)
+            masks = ws.doc.flip(req.horizontal, masks)
             h, w = ws.doc.source.shape[:2]
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

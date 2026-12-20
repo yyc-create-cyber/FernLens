@@ -2,8 +2,7 @@ import { computed, ref, watch } from 'vue'
 import { darkTheme, type GlobalThemeOverrides } from 'naive-ui'
 
 export type ThemeFamily =
-  | 'light'
-  | 'dark'
+  | 'glass'
   | 'art'
   | 'solarized'
   | 'tokyo-night'
@@ -13,8 +12,8 @@ export type ThemeFamily =
 export type ThemeMode = 'dark' | 'light'
 
 export type ThemeId =
-  | 'light'
-  | 'dark'
+  | 'glass-dark'
+  | 'glass-light'
   | 'art'
   | 'solarized-dark'
   | 'solarized-light'
@@ -36,25 +35,13 @@ export interface ThemeMeta {
 
 export const THEME_LIST: readonly ThemeMeta[] = [
   {
-    family: 'light',
-    name: 'Light Glass',
-    supportsModes: false,
-    fixedMode: 'light',
-    glass: true,
-    preview: {
-      light: { canvas: '#ffffff', bar: 'rgba(195, 228, 255, 0.85)', accent: '#2563eb', textColor: '#0a0f1c', blur: true },
-      dark:  { canvas: '#ffffff', bar: 'rgba(195, 228, 255, 0.85)', accent: '#2563eb', textColor: '#0a0f1c', blur: true },
-    },
-  },
-  {
-    family: 'dark',
-    name: 'Dark Glass',
-    supportsModes: false,
-    fixedMode: 'dark',
+    family: 'glass',
+    name: 'Glass',
+    supportsModes: true,
     glass: true,
     preview: {
       dark:  { canvas: '#000000', bar: 'rgba(12, 34, 78, 0.88)', accent: '#60a5fa', textColor: '#ffffff', blur: true },
-      light: { canvas: '#000000', bar: 'rgba(12, 34, 78, 0.88)', accent: '#60a5fa', textColor: '#ffffff', blur: true },
+      light: { canvas: '#ffffff', bar: 'rgba(195, 228, 255, 0.85)', accent: '#2563eb', textColor: '#0a0f1c', blur: true },
     },
   },
   {
@@ -119,18 +106,21 @@ function readInitialFamily(): ThemeFamily {
   try {
     const saved = localStorage.getItem(FAMILY_STORAGE_KEY) || ''
     if (FAMILY_SET.has(saved)) return saved as ThemeFamily
+    if (saved === 'light' || saved === 'dark' || saved.startsWith('glass')) return 'glass'
     if (saved.startsWith('solarized')) return 'solarized'
     if (saved.startsWith('tokyo-night')) return 'tokyo-night'
     if (saved.startsWith('dream')) return 'dream'
   } catch { /* ignore */ }
-  return 'dark'
+  return 'glass'
 }
 
 function readInitialMode(): ThemeMode {
   try {
+    const saved = localStorage.getItem(FAMILY_STORAGE_KEY) || ''
+    if (saved === 'light') return 'light'
+    if (saved === 'dark') return 'dark'
     const savedMode = localStorage.getItem(MODE_STORAGE_KEY)
     if (savedMode === 'light' || savedMode === 'dark') return savedMode
-    const saved = localStorage.getItem(FAMILY_STORAGE_KEY) || ''
     if (saved.endsWith('-light')) return 'light'
   } catch { /* ignore */ }
   return 'dark'
@@ -140,7 +130,7 @@ export const themeFamily = ref<ThemeFamily>(readInitialFamily())
 export const themeMode = ref<ThemeMode>(readInitialMode())
 
 export const currentThemeMeta = computed<ThemeMeta>(
-  () => THEME_LIST.find((t) => t.family === themeFamily.value) ?? THEME_LIST[1],
+  () => THEME_LIST.find((t) => t.family === themeFamily.value) ?? THEME_LIST[0],
 )
 
 export const supportsModeSwitch = computed<boolean>(() => currentThemeMeta.value.supportsModes)
@@ -155,6 +145,7 @@ export const isGlassTheme = computed<boolean>(() => currentThemeMeta.value.glass
 
 export const themeId = computed<ThemeId>(() => {
   const f = themeFamily.value
+  if (f === 'glass') return effectiveMode.value === 'light' ? 'glass-light' : 'glass-dark'
   if (f === 'solarized') return effectiveMode.value === 'light' ? 'solarized-light' : 'solarized-dark'
   if (f === 'tokyo-night') return effectiveMode.value === 'light' ? 'tokyo-night-light' : 'tokyo-night-dark'
   if (f === 'dream') return effectiveMode.value === 'light' ? 'dream-light' : 'dream-dark'
@@ -186,9 +177,12 @@ export function setThemeMode(mode: ThemeMode): void {
   syncDomTheme()
 }
 
-/** 兼容旧调用：支持直接传入 ThemeFamily 或完整 ThemeId（如 'solarized-light'）。 */
-export function applyTheme(id: ThemeFamily | ThemeId): void {
-  if (id === 'solarized-dark' || id === 'solarized-light') {
+/** 兼容旧调用：支持直接传入 ThemeFamily 或完整 ThemeId（如 'solarized-light'、'light'、'dark'）。 */
+export function applyTheme(id: ThemeFamily | ThemeId | 'light' | 'dark'): void {
+  if (id === 'glass-dark' || id === 'glass-light' || id === 'dark' || id === 'light') {
+    themeFamily.value = 'glass'
+    themeMode.value = (id === 'glass-light' || id === 'light') ? 'light' : 'dark'
+  } else if (id === 'solarized-dark' || id === 'solarized-light') {
     themeFamily.value = 'solarized'
     themeMode.value = id === 'solarized-light' ? 'light' : 'dark'
   } else if (id === 'tokyo-night-dark' || id === 'tokyo-night-light') {
@@ -216,7 +210,7 @@ const UI_FONT = 'Inter, "Microsoft YaHei UI", "PingFang SC", system-ui, sans-ser
 
 export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
   const id = themeId.value
-  if (id === 'light') {
+  if (id === 'glass-light') {
     return {
       common: {
         primaryColor: '#2563eb',
@@ -271,15 +265,15 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
         bodyColor: '#002b36',
         cardColor: '#073642',
         modalColor: '#073642',
-        popoverColor: '#073642',
+        popoverColor: '#094150',
         inputColor: '#002b36',
         textColorBase: '#eee8d5',
         textColor1: '#eee8d5',
         textColor2: '#93a1a1',
         textColor3: '#657b83',
-        borderColor: 'rgba(147, 161, 161, 0.22)',
-        dividerColor: 'rgba(147, 161, 161, 0.14)',
-        borderRadius: '7px',
+        borderColor: '#1b4f5c',
+        dividerColor: '#12434f',
+        borderRadius: '6px',
         fontFamily: UI_FONT,
       },
     }
@@ -300,9 +294,9 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
         textColor1: '#073642',
         textColor2: '#586e75',
         textColor3: '#657b83',
-        borderColor: 'rgba(88, 110, 117, 0.24)',
-        dividerColor: 'rgba(88, 110, 117, 0.16)',
-        borderRadius: '7px',
+        borderColor: '#cec6b0',
+        dividerColor: '#ddd5c0',
+        borderRadius: '6px',
         fontFamily: UI_FONT,
       },
     }
@@ -415,15 +409,15 @@ export const naiveThemeOverrides = computed<GlobalThemeOverrides>(() => {
         textColor1: '#e6e6e6',
         textColor2: '#b8b8b8',
         textColor3: '#808080',
-        borderColor: 'rgba(255, 255, 255, 0.11)',
-        dividerColor: 'rgba(255, 255, 255, 0.08)',
+        borderColor: '#3a3a3a',
+        dividerColor: '#313131',
         borderRadius: '5px',
         fontFamily: UI_FONT,
       },
     }
   }
 
-  // 'dark': 黑色背景，白色文字，深蓝色毛玻璃侧栏与顶栏
+  // 'glass-dark': 黑色背景，白色文字，深蓝色毛玻璃侧栏与顶栏
   return {
     common: {
       primaryColor: '#60a5fa',
@@ -462,7 +456,7 @@ export interface CanvasThemePalette {
 
 export function getCanvasPalette(id: ThemeId = themeId.value): CanvasThemePalette {
   switch (id) {
-    case 'light':
+    case 'glass-light':
       return {
         viewportBg: '#ffffff', cardBg: '#f4f9ff', wellBg: '#f0f7ff',
         gridLine: 'rgba(15, 23, 42, 0.08)', axisLine: 'rgba(15, 23, 42, 0.24)',

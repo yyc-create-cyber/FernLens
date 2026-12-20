@@ -1,9 +1,9 @@
 /* ============================================================
-   FernLens — Multi-Theme Design System (Light Glass / Dark Glass / Art Ochre)
+   FernLens — Multi-Theme Design System
    ============================================================ */
 
 :root,
-:root[data-theme="dark"] {
+:root[data-theme="glass-dark"] {
   color-scheme: dark;
 
   /* Dark: Pure Black canvas + White text + Deep-Blue Frosted Glass */
@@ -77,7 +77,7 @@
   --font-brand: "Cambria", "Constantia", "Songti SC", "SimSun", serif;
 }
 
-:root[data-theme="light"] {
+:root[data-theme="glass-light"] {
   color-scheme: light;
 
   /* Light: White canvas + Black text + Light-Blue Frosted Glass */
@@ -208,6 +208,7 @@
 
 :root[data-theme="solarized-dark"] {
   color-scheme: dark;
+  /* Solarized Dark: 纯净无毛玻璃经典低眩光配色 */
   --bg:            #002b36;
   --bg-canvas:     #00222b;
   --panel:         #073642;
@@ -221,13 +222,13 @@
   --glass-modal:   #073642;
   --glass-popover: #094150;
   --glass-blur:    none;
-  --glass-border:  rgba(147, 161, 161, 0.22);
-  --glass-shadow:  0 4px 16px rgba(0, 18, 24, 0.45);
-  --glass-modal-shadow: 0 18px 46px rgba(0, 18, 24, 0.62);
+  --glass-border:  #194c59;
+  --glass-shadow:  none;
+  --glass-modal-shadow: 0 10px 28px rgba(0, 14, 19, 0.55);
 
-  --line:          rgba(147, 161, 161, 0.14);
-  --line-2:        rgba(147, 161, 161, 0.24);
-  --line-3:        rgba(147, 161, 161, 0.40);
+  --line:          #12434f;
+  --line-2:        #1d5361;
+  --line-3:        #2d6a7a;
 
   --text:          #eee8d5;
   --text-2:        #93a1a1;
@@ -235,40 +236,41 @@
 
   --accent:        #2aa198;
   --accent-hi:     #35bdb2;
-  --accent-soft:   rgba(42, 161, 152, 0.20);
-  --accent-line:   rgba(42, 161, 152, 0.54);
+  --accent-soft:   #0c4c52;
+  --accent-line:   #2aa198;
   --accent-text:   #9ee8e1;
 
-  --surface-1:     rgba(238, 232, 213, 0.06);
-  --surface-2:     rgba(238, 232, 213, 0.11);
-  --surface-3:     rgba(238, 232, 213, 0.18);
-  --surface-hover: rgba(238, 232, 213, 0.10);
+  --surface-1:     #093d4a;
+  --surface-2:     #0e4857;
+  --surface-3:     #145566;
+  --surface-hover: #0d4554;
 
-  --solid-bg:      linear-gradient(180deg, #2aa198, #1f827a);
-  --solid-bg-hi:   linear-gradient(180deg, #35bdb2, #2aa198);
+  --solid-bg:      #2aa198;
+  --solid-bg-hi:   #35bdb2;
   --solid-text:    #fdf6e3;
 
   --success:       #859900;
   --warn:          #b58900;
   --danger:        #dc322f;
 
-  --track:         rgba(147, 161, 161, 0.24);
+  --track:         #194c59;
   --fill:          #2aa198;
-  --zero-tick:     rgba(147, 161, 161, 0.40);
+  --zero-tick:     #3b6d7a;
   --thumb-bg:      #fdf6e3;
   --thumb-active:  #eee8d5;
-  --thumb-shadow:  0 1px 4px rgba(0, 18, 24, 0.75), 0 0 0 1px rgba(42, 161, 152, 0.55);
+  --thumb-shadow:  0 1px 2px rgba(0, 18, 24, 0.7), 0 0 0 1px #2aa198;
 
   --tip-bg:        #00222b;
-  --tip-border:    rgba(42, 161, 152, 0.45);
+  --tip-border:    #2aa198;
   --tip-text:      #eee8d5;
-  --kbd-bg:        rgba(238, 232, 213, 0.10);
-  --scroll-thumb:  rgba(147, 161, 161, 0.24);
-  --scroll-hover:  rgba(147, 161, 161, 0.44);
+  --kbd-bg:        #0c4452;
+  --scroll-thumb:  #255764;
+  --scroll-hover:  #3a7280;
 }
 
 :root[data-theme="solarized-light"] {
   color-scheme: light;
+  /* Solarized Light: 纯净无毛玻璃经典浅色配色 */
   --bg:            #fdf6e3;
   --bg-canvas:     #fbf3dd;
   --panel:         #eee8d5;
@@ -282,13 +284,13 @@
   --glass-modal:   #fdf6e3;
   --glass-popover: #f5efde;
   --glass-blur:    none;
-  --glass-border:  rgba(88, 110, 117, 0.24);
-  --glass-shadow:  0 2px 10px rgba(7, 54, 66, 0.10);
-  --glass-modal-shadow: 0 14px 36px rgba(7, 54, 66, 0.20);
+  --glass-border:  #cbc3ae;
+  --glass-shadow:  none;
+  --glass-modal-shadow: 0 10px 26px rgba(7, 54, 66, 0.16);
 
-  --line:          rgba(88, 110, 117, 0.16);
-  --line-2:        rgba(88, 110, 117, 0.26);
-  --line-3:        rgba(88, 110, 117, 0.42);
+  --line:          #dcd4bf;
+  --line-2:        #cbc3ae;
+  --line-3:        #b3ab96;
 
   --text:          #073642;
   --text-2:        #586e75;
@@ -296,36 +298,36 @@
 
   --accent:        #268bd2;
   --accent-hi:     #1c73b0;
-  --accent-soft:   rgba(38, 139, 210, 0.15);
-  --accent-line:   rgba(38, 139, 210, 0.48);
+  --accent-soft:   #d8e6ec;
+  --accent-line:   #268bd2;
   --accent-text:   #155b8a;
 
-  --surface-1:     rgba(7, 54, 66, 0.055);
-  --surface-2:     rgba(7, 54, 66, 0.10);
-  --surface-3:     rgba(7, 54, 66, 0.16);
-  --surface-hover: rgba(7, 54, 66, 0.09);
+  --surface-1:     #e6dfcb;
+  --surface-2:     #ddd5bf;
+  --surface-3:     #d1c9b2;
+  --surface-hover: #e1dac6;
 
-  --solid-bg:      linear-gradient(180deg, #268bd2, #1c73b0);
-  --solid-bg-hi:   linear-gradient(180deg, #379de5, #268bd2);
+  --solid-bg:      #268bd2;
+  --solid-bg-hi:   #379de5;
   --solid-text:    #fdf6e3;
 
   --success:       #6d7e00;
   --warn:          #9e7700;
   --danger:        #dc322f;
 
-  --track:         rgba(7, 54, 66, 0.18);
+  --track:         #cfc7b2;
   --fill:          #268bd2;
-  --zero-tick:     rgba(7, 54, 66, 0.34);
+  --zero-tick:     #a39b86;
   --thumb-bg:      #fdf6e3;
   --thumb-active:  #ffffff;
-  --thumb-shadow:  0 1px 3px rgba(7, 54, 66, 0.32), 0 0 0 1px rgba(38, 139, 210, 0.48);
+  --thumb-shadow:  0 1px 2px rgba(7, 54, 66, 0.25), 0 0 0 1px #268bd2;
 
   --tip-bg:        #073642;
-  --tip-border:    rgba(38, 139, 210, 0.42);
+  --tip-border:    #268bd2;
   --tip-text:      #fdf6e3;
-  --kbd-bg:        rgba(7, 54, 66, 0.08);
-  --scroll-thumb:  rgba(88, 110, 117, 0.22);
-  --scroll-hover:  rgba(88, 110, 117, 0.38);
+  --kbd-bg:        #e2dbc7;
+  --scroll-thumb:  #c5bda8;
+  --scroll-hover:  #a8a08b;
 }
 
 :root[data-theme="tokyo-night-dark"] {
@@ -576,7 +578,7 @@
 
 :root[data-theme="lightroom"] {
   color-scheme: dark;
-  /* Lightroom: 仿 Adobe Lightroom Classic 中性灰深色专业调色外观 */
+  /* Lightroom: 仿 Adobe Lightroom Classic 中性灰深色专业调色外观（纯净无任何玻璃效果） */
   --bg:            #181818;
   --bg-canvas:     #141414;
   --panel:         #252525;
@@ -591,8 +593,8 @@
   --glass-popover: #2d2d2d;
   --glass-blur:    none;
   --glass-border:  #3a3a3a;
-  --glass-shadow:  0 2px 10px rgba(0, 0, 0, 0.48);
-  --glass-modal-shadow: 0 16px 42px rgba(0, 0, 0, 0.68);
+  --glass-shadow:  none;
+  --glass-modal-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
 
   --line:          #333333;
   --line-2:        #424242;
@@ -604,17 +606,17 @@
 
   --accent:        #4b8df8;
   --accent-hi:     #6aa1fa;
-  --accent-soft:   rgba(75, 141, 248, 0.20);
-  --accent-line:   rgba(75, 141, 248, 0.54);
+  --accent-soft:   #26374f;
+  --accent-line:   #4b8df8;
   --accent-text:   #cfe1ff;
 
-  --surface-1:     rgba(255, 255, 255, 0.045);
-  --surface-2:     rgba(255, 255, 255, 0.085);
-  --surface-3:     rgba(255, 255, 255, 0.14);
-  --surface-hover: rgba(255, 255, 255, 0.08);
+  --surface-1:     #2c2c2c;
+  --surface-2:     #343434;
+  --surface-3:     #3f3f3f;
+  --surface-hover: #323232;
 
-  --solid-bg:      linear-gradient(180deg, #4b8df8, #3272dc);
-  --solid-bg-hi:   linear-gradient(180deg, #639cf9, #4582e6);
+  --solid-bg:      #4b8df8;
+  --solid-bg-hi:   #5e9af9;
   --solid-text:    #ffffff;
 
   --success:       #4ade80;
@@ -626,14 +628,14 @@
   --zero-tick:     #666666;
   --thumb-bg:      #dcdcdc;
   --thumb-active:  #ffffff;
-  --thumb-shadow:  0 1px 3px rgba(0, 0, 0, 0.8), 0 0 0 1px #525252;
+  --thumb-shadow:  0 1px 2px rgba(0, 0, 0, 0.75), 0 0 0 1px #525252;
 
   --tip-bg:        #1b1b1b;
   --tip-border:    #484848;
   --tip-text:      #e6e6e6;
-  --kbd-bg:        rgba(255, 255, 255, 0.08);
-  --scroll-thumb:  rgba(255, 255, 255, 0.16);
-  --scroll-hover:  rgba(255, 255, 255, 0.30);
+  --kbd-bg:        #303030;
+  --scroll-thumb:  #444444;
+  --scroll-hover:  #5a5a5a;
   --r-1: 4px;
   --r-2: 6px;
   --r-3: 8px;
@@ -889,32 +891,32 @@ button { font: inherit; color: inherit; }
   box-shadow: var(--glass-modal-shadow);
 }
 
-:root[data-theme="dark"] .n-modal-mask,
-:root[data-theme="light"] .n-modal-mask,
+:root[data-theme="glass-dark"] .n-modal-mask,
+:root[data-theme="glass-light"] .n-modal-mask,
 :root[data-theme="dream-dark"] .n-modal-mask,
 :root[data-theme="dream-light"] .n-modal-mask {
   backdrop-filter: blur(5px);
   -webkit-backdrop-filter: blur(5px);
 }
-:root[data-theme="dark"] .n-modal-mask,
+:root[data-theme="glass-dark"] .n-modal-mask,
 :root[data-theme="dream-dark"] .n-modal-mask {
   background-color: rgba(0, 6, 18, 0.42) !important;
 }
-:root[data-theme="light"] .n-modal-mask,
+:root[data-theme="glass-light"] .n-modal-mask,
 :root[data-theme="dream-light"] .n-modal-mask {
   background-color: rgba(15, 23, 42, 0.18) !important;
 }
 
-:root[data-theme="dark"] .n-modal.n-card,
-:root[data-theme="light"] .n-modal.n-card,
+:root[data-theme="glass-dark"] .n-modal.n-card,
+:root[data-theme="glass-light"] .n-modal.n-card,
 :root[data-theme="dream-dark"] .n-modal.n-card,
 :root[data-theme="dream-light"] .n-modal.n-card,
-:root[data-theme="dark"] .n-dialog.n-modal,
-:root[data-theme="light"] .n-dialog.n-modal,
+:root[data-theme="glass-dark"] .n-dialog.n-modal,
+:root[data-theme="glass-light"] .n-dialog.n-modal,
 :root[data-theme="dream-dark"] .n-dialog.n-modal,
 :root[data-theme="dream-light"] .n-dialog.n-modal,
-:root[data-theme="dark"] .n-drawer,
-:root[data-theme="light"] .n-drawer,
+:root[data-theme="glass-dark"] .n-drawer,
+:root[data-theme="glass-light"] .n-drawer,
 :root[data-theme="dream-dark"] .n-drawer,
 :root[data-theme="dream-light"] .n-drawer {
   background: var(--glass-modal) !important;
@@ -924,16 +926,16 @@ button { font: inherit; color: inherit; }
   box-shadow: var(--glass-modal-shadow) !important;
 }
 
-:root[data-theme="dark"] .n-dropdown-menu,
-:root[data-theme="light"] .n-dropdown-menu,
+:root[data-theme="glass-dark"] .n-dropdown-menu,
+:root[data-theme="glass-light"] .n-dropdown-menu,
 :root[data-theme="dream-dark"] .n-dropdown-menu,
 :root[data-theme="dream-light"] .n-dropdown-menu,
-:root[data-theme="dark"] .n-base-select-menu,
-:root[data-theme="light"] .n-base-select-menu,
+:root[data-theme="glass-dark"] .n-base-select-menu,
+:root[data-theme="glass-light"] .n-base-select-menu,
 :root[data-theme="dream-dark"] .n-base-select-menu,
 :root[data-theme="dream-light"] .n-base-select-menu,
-:root[data-theme="dark"] .n-popover,
-:root[data-theme="light"] .n-popover,
+:root[data-theme="glass-dark"] .n-popover,
+:root[data-theme="glass-light"] .n-popover,
 :root[data-theme="dream-dark"] .n-popover,
 :root[data-theme="dream-light"] .n-popover {
   background: var(--glass-popover) !important;
@@ -943,8 +945,8 @@ button { font: inherit; color: inherit; }
   box-shadow: var(--glass-modal-shadow) !important;
 }
 
-:root[data-theme="dark"] .pl-tip,
-:root[data-theme="light"] .pl-tip,
+:root[data-theme="glass-dark"] .pl-tip,
+:root[data-theme="glass-light"] .pl-tip,
 :root[data-theme="dream-dark"] .pl-tip,
 :root[data-theme="dream-light"] .pl-tip {
   background: var(--glass-popover);
@@ -953,12 +955,50 @@ button { font: inherit; color: inherit; }
   color: var(--text);
   box-shadow: inset 0 0 0 1px var(--glass-border), var(--glass-shadow);
 }
-:root[data-theme="dark"] .pl-tip-arrow,
-:root[data-theme="light"] .pl-tip-arrow,
+:root[data-theme="glass-dark"] .pl-tip-arrow,
+:root[data-theme="glass-light"] .pl-tip-arrow,
 :root[data-theme="dream-dark"] .pl-tip-arrow,
 :root[data-theme="dream-light"] .pl-tip-arrow {
   background: var(--glass-popover);
   border-color: var(--glass-border);
+}
+
+/* Lightroom & Solarized: 完全移除所有玻璃、模糊、高光反光效果 */
+:root[data-theme="lightroom"] .glass-surface,
+:root[data-theme="lightroom"] .glass-modal-surface,
+:root[data-theme="lightroom"] .n-modal-mask,
+:root[data-theme="lightroom"] .n-modal,
+:root[data-theme="lightroom"] .n-drawer,
+:root[data-theme="lightroom"] .n-popover,
+:root[data-theme="lightroom"] .n-dropdown-menu,
+:root[data-theme="lightroom"] .n-base-select-menu,
+:root[data-theme="lightroom"] .pl-tip,
+:root[data-theme="solarized-dark"] .glass-surface,
+:root[data-theme="solarized-dark"] .glass-modal-surface,
+:root[data-theme="solarized-dark"] .n-modal-mask,
+:root[data-theme="solarized-dark"] .n-modal,
+:root[data-theme="solarized-dark"] .n-drawer,
+:root[data-theme="solarized-dark"] .n-popover,
+:root[data-theme="solarized-dark"] .n-dropdown-menu,
+:root[data-theme="solarized-dark"] .n-base-select-menu,
+:root[data-theme="solarized-dark"] .pl-tip,
+:root[data-theme="solarized-light"] .glass-surface,
+:root[data-theme="solarized-light"] .glass-modal-surface,
+:root[data-theme="solarized-light"] .n-modal-mask,
+:root[data-theme="solarized-light"] .n-modal,
+:root[data-theme="solarized-light"] .n-drawer,
+:root[data-theme="solarized-light"] .n-popover,
+:root[data-theme="solarized-light"] .n-dropdown-menu,
+:root[data-theme="solarized-light"] .n-base-select-menu,
+:root[data-theme="solarized-light"] .pl-tip {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-theme="lightroom"] .btn.solid,
+:root[data-theme="solarized-dark"] .btn.solid,
+:root[data-theme="solarized-light"] .btn.solid {
+  box-shadow: none;
 }
 
 /* ---- Tooltip (v-tip) ---- */

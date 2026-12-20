@@ -17,7 +17,7 @@ import { useEditor, imagePicked, pickDofFocusAt, setStampSourcePt, stampBrushRad
          setViewEdge, requestDetail } from '@/stores/editor'
 import Icon from '@/components/Icon'
 import { t } from '@/lib/i18n'
-import { getCanvasPalette, themeId } from '@/lib/theme'
+import { effectiveMode, getCanvasPalette, isGlassTheme, themeId } from '@/lib/theme'
 import type { MaskShape, MaskState } from '@/api/types'
 
 const props = withDefaults(defineProps<{ sidebarOverlayWidth?: number }>(), {
@@ -938,14 +938,33 @@ function drawCropOverlay(ctx: CanvasRenderingContext2D, d: { w: number; h: numbe
   ctx.strokeStyle = '#e2e2e2'
   ctx.lineWidth = 1.6
   ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y)
-  ctx.fillStyle = '#e2e2e2'
+  ctx.fillStyle = '#ffffff'
   for (const [hx, hy] of [[a.x, a.y], [b.x, a.y], [a.x, b.y], [b.x, b.y]] as const) {
-    ctx.fillRect(hx - 4, hy - 4, 8, 8)
+    ctx.fillRect(hx - 4.5, hy - 4.5, 9, 9)
   }
   ctx.fillRect((a.x + b.x) / 2 - 4, a.y - 4, 8, 8)
   ctx.fillRect((a.x + b.x) / 2 - 4, b.y - 4, 8, 8)
   ctx.fillRect(a.x - 4, (a.y + b.y) / 2 - 4, 8, 8)
   ctx.fillRect(b.x - 4, (a.y + b.y) / 2 - 4, 8, 8)
+
+  // Live cropped pixel size badge
+  const cwPx = Math.max(1, Math.round(r.x1 - r.x0))
+  const chPx = Math.max(1, Math.round(r.y1 - r.y0))
+  const label = store.cropAngle
+    ? `${cwPx} × ${chPx}  ·  ${store.cropAngle > 0 ? '+' : ''}${store.cropAngle.toFixed(1)}°`
+    : `${cwPx} × ${chPx}`
+  ctx.save()
+  ctx.font = '600 11px sans-serif'
+  const tw = ctx.measureText(label).width
+  const bx = Math.max(8, Math.min(el.clientWidth - tw - 20, (a.x + b.x - tw - 14) / 2))
+  const by = a.y > 30 ? a.y - 26 : a.y + 8
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.72)'
+  ctx.fillRect(bx, by, tw + 14, 20)
+  ctx.fillStyle = '#f8fafc'
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(label, bx + 7, by + 10.5)
+  ctx.restore()
 }
 
 function cropHitHandle(sx: number, sy: number, d: { w: number; h: number }): string | null {
@@ -1022,9 +1041,9 @@ function redraw(): void {
   const { z, ox, oy } = curTransform()
   const vw = visibleWidth()
   const fit = fitScale()
-  const isGlassTheme = themeId.value === 'light' || themeId.value === 'dark'
   const isZoomedIn = view.manual && z > fit * 1.005
-  const showSidebarBlur = props.sidebarOverlayWidth > 0 && store.enhancedGlass && isGlassTheme && isZoomedIn
+  const overlapsSidebar = view.manual && (ox + d.w * z > vw + 1)
+  const showSidebarBlur = props.sidebarOverlayWidth > 0 && store.enhancedGlass && isGlassTheme.value && (isZoomedIn || overlapsSidebar)
 
   zoomPct.value = Math.round(z * 100)
   reportViewEdge(z, vw, ch, dpr)
@@ -1053,7 +1072,7 @@ function redraw(): void {
   drawMainPhoto()
   ctx.restore()
 
-  // 毛玻璃效果增强：图片放大且为深/浅色玻璃外观时，在侧栏覆盖区域显示高斯虚化处理过的被盖住图片部分
+  // 毛玻璃效果增强：图片放大且为 Glass 或 Dream 毛玻璃外观时，在侧栏覆盖区域显示高斯虚化处理过的被盖住图片部分
   if (showSidebarBlur && cw > vw) {
     ctx.save()
     ctx.beginPath()
@@ -1066,7 +1085,7 @@ function redraw(): void {
   }
 
   // Subtle frame border so light-themed white photos on white canvas have clear edges
-  if (themeId.value !== 'dark') {
+  if (effectiveMode.value === 'light') {
     ctx.save()
     ctx.beginPath()
     ctx.rect(0, 0, vw, ch)
@@ -1617,7 +1636,7 @@ watch(() => store.zoomCommand.seq, () => {
 watch(() => [themeId.value, store.enhancedGlass, props.sidebarOverlayWidth, store.stampSize, store.stampFeather, store.stampSourcePt, store.stampPickingSource, store.dofFocusPt, store.dofPicking, store.aiStudioOpen, store.aiChatOpen, store.aiWindowTab], () => redraw())
 watch(() => [store.editMode, store.maskSelected, store.maskSubSelected, store.maskOverlay,
             store.maskAdjusting, store.activeTab, store.polyDrawing,
-            store.maskHover, store.maskReveal, store.cropRect, store.comparing],
+            store.maskHover, store.maskReveal, store.cropRect, store.cropAngle, store.comparing],
       () => redraw(), { deep: true })
 watch(() => {
   const s = activeMaskShape()
@@ -1653,7 +1672,7 @@ const cursorClass = computed(() => {
       @contextmenu.prevent
     />
 
-    <div v-if="themeId === 'dark'" class="vignette" />
+    <div v-if="themeId === 'glass-dark'" class="vignette" />
 
     <div v-if="store.loaded && store.editMode === 'mask' && store.polyDrawing" class="poly-bar"
          :style="{ left: `calc(50% - ${(sidebarOverlayWidth || 0) / 2}px)` }">

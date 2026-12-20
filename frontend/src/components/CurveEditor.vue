@@ -6,7 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { buildLut } from '@/lib/curve'
 import { CURVE_CHANNEL_COLORS, CURVE_CHANNEL_LABELS } from '@/lib/presets'
 import { vTip } from '@/lib/tip'
-import { getCanvasPalette, themeId } from '@/lib/theme'
+import { effectiveMode, getCanvasPalette, themeId } from '@/lib/theme'
 import { t, tx } from '@/lib/i18n'
 import type { CurveChannel, CurvePoints } from '@/api/types'
 import { CURVE_CHANNELS, defaultCurves } from '@/api/types'
@@ -159,7 +159,7 @@ function redraw(): void {
     drawHistogramLayer(ctx, r, props.hist.red, 'rgb(226,92,92)', 70 / 255)
     drawHistogramLayer(ctx, r, props.hist.green, 'rgb(118,200,110)', 70 / 255)
     drawHistogramLayer(ctx, r, props.hist.blue, 'rgb(96,150,230)', 70 / 255)
-    drawHistogramLayer(ctx, r, props.hist.master, themeId.value === 'dark' ? 'rgb(200,200,205)' : 'rgb(60,70,88)', 50 / 255)
+    drawHistogramLayer(ctx, r, props.hist.master, effectiveMode.value === 'dark' ? 'rgb(200,200,205)' : 'rgb(60,70,88)', 50 / 255)
   }
 
   // 其它通道淡色

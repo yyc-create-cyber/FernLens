@@ -2149,6 +2149,11 @@ def rotate90(rgb: np.ndarray, quarter_turns: int = 1) -> np.ndarray:
     return np.ascontiguousarray(np.rot90(rgb, quarter_turns))
 
 
+def flip_image(rgb: np.ndarray, horizontal: bool = True) -> np.ndarray:
+    """水平或垂直翻转图像，无损。"""
+    return np.ascontiguousarray(np.fliplr(rgb) if horizontal else np.flipud(rgb))
+
+
 def rotation_matrix(shape, angle_deg: float) -> np.ndarray:
     """绕图像中心的旋转矩阵（2x3，旧像素坐标 -> 新像素坐标，OpenCV 约定）。"""
     h, w = shape[:2]
@@ -2374,6 +2379,23 @@ def remap_masks_rot90(masks, quarter_turns: int, old_shape) -> tuple:
     remap_mask_geometry(masks, f, old_shape, new_shape, angle_delta=delta,
                         swap_grid_dims=(k % 2 == 1))
     return new_shape
+
+
+def remap_masks_flip(masks, horizontal: bool, shape) -> tuple:
+    """flip_image 之后同步蒙版（含复合子区域 ops），返回原图像形状。"""
+    if horizontal:
+        f = lambda nx, ny: (1.0 - nx, ny)
+    else:
+        f = lambda nx, ny: (nx, 1.0 - ny)
+    remap_mask_geometry(masks, f, shape, shape, angle_delta=0.0,
+                        swap_grid_dims=False)
+    for m in masks:
+        if m.kind == "radial":
+            m.angle = (-float(m.angle)) % 360.0
+        for sub in (getattr(m, "ops", None) or ()):
+            if sub.kind == "radial":
+                sub.angle = (-float(sub.angle)) % 360.0
+    return shape[:2]
 
 
 def crop_rotate(rgb: np.ndarray, rect_norm, angle_deg: float = 0.0,

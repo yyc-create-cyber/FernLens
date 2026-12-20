@@ -332,12 +332,12 @@ onBeforeUnmount(() => {
   outline: none;
 }
 
-:global(:root[data-theme="light"]) .tg-track {
+:global(:root[data-theme-mode="light"]) .tg-track {
   background: #e5e7eb;
   box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.10);
 }
 
-:global(:root[data-theme="dark"]) .tg-track {
+:global(:root[data-theme-mode="dark"]) .tg-track {
   background: rgba(148, 163, 184, 0.18);
   box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.22);
 }

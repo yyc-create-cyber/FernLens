@@ -300,6 +300,23 @@ def test_crop_and_rotate():
         assert len(body["masks"]) == 1
         assert abs(body["masks"][0]["x1"] - 1.0) < 1e-6
 
+        # 水平翻转：尺寸不变，线性蒙版 x 坐标镜像 (0.2 -> 0.8)
+        m_flip = {"kind": "linear", "x1": 0.2, "y1": 0.3, "x2": 0.6, "y2": 0.7}
+        r = _post_json("/api/geometry/flip", {"horizontal": True, "masks": [m_flip]})
+        assert r.status_code == 200, r.text
+        fbody = r.json()
+        assert fbody["width"] == 50 and fbody["height"] == 200
+        assert abs(fbody["masks"][0]["x1"] - 0.8) < 1e-6
+        assert abs(fbody["masks"][0]["y1"] - 0.3) < 1e-6
+
+        # 旋转 180°：尺寸不变，蒙版坐标中心对称 (0.2, 0.3) -> (0.8, 0.7)
+        r = _post_json("/api/geometry/rotate", {"clockwise": True, "turns": 2, "masks": [m_flip]})
+        assert r.status_code == 200, r.text
+        r180 = r.json()
+        assert r180["width"] == 50 and r180["height"] == 200
+        assert abs(r180["masks"][0]["x1"] - 0.8) < 1e-6
+        assert abs(r180["masks"][0]["y1"] - 0.7) < 1e-6
+
 
 def test_histogram():
     with tempfile.TemporaryDirectory() as tmp:

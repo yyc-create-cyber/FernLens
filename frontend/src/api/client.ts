@@ -366,9 +366,12 @@ export const stampClear = () => post<{ serial: number }>('/api/stamp/clear', {})
 export const cropGeometry = (rect: RectNorm, angle: number, masks: MaskState[]) =>
   post<{ masks: MaskState[]; baked: boolean; width: number; height: number }>(
     '/api/geometry/crop', { rect, angle, masks })
-export const rotateGeometry = (clockwise: boolean, masks: MaskState[]) =>
+export const rotateGeometry = (clockwise: boolean, masks: MaskState[], turns = 1) =>
   post<{ masks: MaskState[]; width: number; height: number }>(
-    '/api/geometry/rotate', { clockwise, masks })
+    '/api/geometry/rotate', { clockwise, turns, masks })
+export const flipGeometry = (horizontal: boolean, masks: MaskState[]) =>
+  post<{ masks: MaskState[]; width: number; height: number }>(
+    '/api/geometry/flip', { horizontal, masks })
 
 export const pickAt = (x: number, y: number, patch = 5) =>
   post<PickResult>('/api/pick', { x, y, patch })

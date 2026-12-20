@@ -241,7 +241,7 @@ const state = reactive({
   maskHover: false,
   maskReveal: false,
   // 右侧当前激活的面板 Tab（与 App.vue 同步）
-  activeTab: 'light' as 'light' | 'color' | 'mask' | 'denoise' | 'effects' | 'filter' | 'stamp' | 'history',
+  activeTab: 'light' as 'light' | 'color' | 'crop' | 'mask' | 'denoise' | 'effects' | 'filter' | 'stamp' | 'history',
   // 侧栏子区快速跳转（例如 topbar 菜单点「蒙版 / 取色 / 分级」时自动展开并滚动到位）
   sidebarSection: '' as string,
   sidebarSectionSeq: 0,
@@ -984,7 +984,7 @@ export async function switchWorkspaceTab(tabId: string): Promise<void> {
     state.videoTrimStart = snap.videoTrimStart
     state.videoTrimEnd = snap.videoTrimEnd
     state.lutInfo = snap.lutInfo
-    state.activeTab = (snap.mediaType === 'video' && snap.activeTab === 'mask') ? 'light' : snap.activeTab
+    state.activeTab = (snap.mediaType === 'video' && (snap.activeTab === 'mask' || snap.activeTab === 'crop' || snap.activeTab === 'stamp')) ? 'light' : snap.activeTab
     state.activeFilter = snap.activeFilter
     state.status = snap.status
     syncHistoryView()
@@ -1169,7 +1169,7 @@ function _applyVideoLoaded(v: VideoItem, list: VideoItem[], status = ''): void {
   const restored = videoParams.get(v.id) ?? defaultAdjustments()
   restored.masks = []
   state.adjustments = restored
-  if (state.activeTab === 'mask') state.activeTab = 'light'
+  if (state.activeTab === 'mask' || state.activeTab === 'crop' || state.activeTab === 'stamp') state.activeTab = 'light'
   state.activeFilter = ''
   state.loaded = true
   state.status = status
@@ -2012,7 +2012,7 @@ export async function imagePicked(x: number, y: number): Promise<void> {
   }
 }
 
-export type EditorTab = 'light' | 'color' | 'mask' | 'denoise' | 'effects' | 'filter' | 'stamp' | 'history'
+export type EditorTab = 'light' | 'color' | 'crop' | 'mask' | 'denoise' | 'effects' | 'filter' | 'stamp' | 'history'
 
 // ------------------------------------------------------------ 蒙版（对照旧 ui_window 蒙版面板语义 + 复合蒙版增减）
 const MASK_KIND_NAMES: Record<MaskKind, string> = {
@@ -2022,8 +2022,13 @@ const MASK_KIND_NAMES: Record<MaskKind, string> = {
 let polyBackupPoints: [number, number][] | null = null
 
 export function setActiveTab(next: EditorTab): void {
-  if (state.mediaType === 'video' && next === 'mask') {
-    showToast(tx('视频编辑时蒙版不可用', 'Masks are disabled in video mode'), 'warn', 2600)
+  if (state.mediaType === 'video' && (next === 'mask' || next === 'crop' || next === 'stamp')) {
+    const msg = next === 'crop'
+      ? tx('视频编辑时裁剪与旋转不可用', 'Crop & Rotate are disabled in video mode')
+      : next === 'stamp'
+        ? tx('视频编辑时仿制图章不可用', 'Clone Stamp is disabled in video mode')
+        : tx('视频编辑时蒙版不可用', 'Masks are disabled in video mode')
+    showToast(msg, 'warn', 2600)
     return
   }
   if (state.polyDrawing && next !== 'mask') {
@@ -2031,9 +2036,32 @@ export function setActiveTab(next: EditorTab): void {
   }
   const prev = state.activeTab
   state.activeTab = next
+  if (next === 'crop') {
+    if (state.editMode === 'mask') exitMaskEdit()
+    if (state.editMode === 'stamp') {
+      state.editMode = null
+      state.stampPickingSource = false
+    }
+    if (state.loaded && state.editMode !== 'crop') {
+      state.editMode = 'crop'
+      state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
+      state.cropAngle = 0
+      state.cropAspect = 'free'
+      state.status = tx('拖动调整裁剪框或旋转图片；Enter 应用，Esc 取消', 'Drag crop frame or rotate image; Enter to apply, Esc to cancel')
+    }
+  } else if (prev === 'crop' && state.editMode === 'crop') {
+    state.editMode = null
+    state.cropRect = null
+    state.cropAngle = 0
+    state.status = ''
+  }
   if (next === 'stamp') {
     if (state.editMode === 'mask') exitMaskEdit()
-    if (state.editMode === 'crop') cancelCrop()
+    if (state.editMode === 'crop') {
+      state.editMode = null
+      state.cropRect = null
+      state.cropAngle = 0
+    }
     if (state.loaded) {
       state.editMode = 'stamp'
       state.stampPickingSource = !state.stampSourcePt
@@ -2844,19 +2872,34 @@ export async function stampClear(): Promise<void> {
   }
 }
 
-// ------------------------------------------------------------ 裁剪/旋转（服务端 crop_rotate 权威计算）
+// ------------------------------------------------------------ 裁剪/旋转/翻转（服务端权威计算）
 const ASPECT_MAP: Record<string, number | null> = {
   free: null, orig: 0, '1:1': 1, '3:2': 3 / 2, '4:3': 4 / 3, '16:9': 16 / 9,
 }
 
+function _refreshAfterGeometry(): void {
+  const id = state.currentImageId
+  if (id !== null) {
+    originalBlobs.delete(id)
+    originalBmps.get(id)?.close()
+    originalBmps.delete(id)
+    state.originalBmp = null
+    void _ensureOriginal(id)
+  }
+  void refreshLibrary()
+}
+
 export function enterCrop(): void {
-  if (!state.loaded) return
+  if (!state.loaded || state.mediaType === 'video') return
   finishOrDiscardPendingPolygon()
+  if (state.editMode === 'mask') exitMaskEdit()
+  if (state.editMode === 'stamp') state.stampPickingSource = false
+  state.activeTab = 'crop'
   state.editMode = 'crop'
   state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
   state.cropAngle = 0
   state.cropAspect = 'free'
-  state.status = '拖动调整裁剪框；Enter 应用，Esc 取消'
+  state.status = tx('拖动调整裁剪框或旋转图片；Enter 应用，Esc 取消', 'Drag crop frame or rotate image; Enter to apply, Esc to cancel')
 }
 
 export function cancelCrop(): void {
@@ -2866,6 +2909,23 @@ export function cancelCrop(): void {
     state.cropAngle = 0
     state.status = ''
   }
+  if (state.activeTab === 'crop') {
+    state.activeTab = 'light'
+  }
+}
+
+export function setCropAspect(aspect: string): void {
+  state.cropAspect = aspect
+  if (state.cropRect && aspect !== 'free') {
+    state.cropRect = constrainCropRect(state.cropRect)
+  }
+}
+
+export function resetCropBox(): void {
+  if (state.editMode !== 'crop') return
+  state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
+  state.cropAngle = 0
+  state.cropAspect = 'free'
 }
 
 export async function applyCrop(): Promise<void> {
@@ -2882,28 +2942,95 @@ export async function applyCrop(): Promise<void> {
     state.editMode = null
     state.cropRect = null
     state.cropAngle = 0
-    state.status = r.baked ? '已应用裁剪；图章修改已一并合并' : '已应用裁剪'
-    notifyCommittedLabeled('裁剪/拉直')
+    if (state.activeTab === 'crop') state.activeTab = 'light'
+    state.status = r.baked
+      ? tx('已应用裁剪；图章修改已一并合并', 'Crop applied; clone stamp edits baked')
+      : tx(`已应用裁剪（${r.width} × ${r.height}）`, `Crop applied (${r.width} × ${r.height})`)
+    _refreshAfterGeometry()
+    triggerZoom('fit')
+    notifyCommittedLabeled(tx('裁剪/拉直', 'Crop / Straighten'))
   } catch (err) {
-    state.status = `裁剪失败：${err instanceof Error ? err.message : err}`
+    state.status = `${tx('裁剪失败：', 'Crop failed: ')}${err instanceof Error ? err.message : err}`
   } finally {
     state.cropPending = false
   }
 }
 
 export async function rotate90(clockwise: boolean): Promise<void> {
-  if (!state.loaded) return
+  if (!state.loaded || state.mediaType === 'video' || state.cropPending) return
+  state.cropPending = true
   try {
     const r = await api.rotateGeometry(clockwise,
+      toRaw(state.adjustments.masks) as MaskState[], 1)
+    state.adjustments.masks = r.masks
+    state.width = r.width
+    state.height = r.height
+    state.serial++
+    if (state.editMode === 'crop') {
+      state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
+      state.cropAngle = 0
+      if (state.cropAspect !== 'free') state.cropRect = constrainCropRect(state.cropRect)
+    }
+    _refreshAfterGeometry()
+    triggerZoom('fit')
+    const lbl = clockwise ? tx('右转 90°', 'Rotate 90° R') : tx('左转 90°', 'Rotate 90° L')
+    notifyCommittedLabeled(lbl)
+    state.status = clockwise ? tx('已右转 90°', 'Rotated 90° clockwise') : tx('已左转 90°', 'Rotated 90° counter-clockwise')
+  } catch (err) {
+    state.status = `${tx('旋转失败：', 'Rotate failed: ')}${err instanceof Error ? err.message : err}`
+  } finally {
+    state.cropPending = false
+  }
+}
+
+export async function rotate180(): Promise<void> {
+  if (!state.loaded || state.mediaType === 'video' || state.cropPending) return
+  state.cropPending = true
+  try {
+    const r = await api.rotateGeometry(true,
+      toRaw(state.adjustments.masks) as MaskState[], 2)
+    state.adjustments.masks = r.masks
+    state.width = r.width
+    state.height = r.height
+    state.serial++
+    if (state.editMode === 'crop') {
+      state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
+      state.cropAngle = 0
+      if (state.cropAspect !== 'free') state.cropRect = constrainCropRect(state.cropRect)
+    }
+    _refreshAfterGeometry()
+    notifyCommittedLabeled(tx('旋转 180°', 'Rotate 180°'))
+    state.status = tx('已旋转 180°', 'Rotated 180°')
+  } catch (err) {
+    state.status = `${tx('旋转失败：', 'Rotate failed: ')}${err instanceof Error ? err.message : err}`
+  } finally {
+    state.cropPending = false
+  }
+}
+
+export async function flipImage(horizontal: boolean): Promise<void> {
+  if (!state.loaded || state.mediaType === 'video' || state.cropPending) return
+  state.cropPending = true
+  try {
+    const r = await api.flipGeometry(horizontal,
       toRaw(state.adjustments.masks) as MaskState[])
     state.adjustments.masks = r.masks
     state.width = r.width
     state.height = r.height
     state.serial++
-    notifyCommittedLabeled(clockwise ? '右转 90°' : '左转 90°')
-    state.status = clockwise ? '已右转 90°' : '已左转 90°'
+    if (state.editMode === 'crop') {
+      state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
+      state.cropAngle = 0
+      if (state.cropAspect !== 'free') state.cropRect = constrainCropRect(state.cropRect)
+    }
+    _refreshAfterGeometry()
+    const lbl = horizontal ? tx('水平翻转', 'Flip Horizontal') : tx('垂直翻转', 'Flip Vertical')
+    notifyCommittedLabeled(lbl)
+    state.status = horizontal ? tx('已水平翻转', 'Flipped horizontally') : tx('已垂直翻转', 'Flipped vertically')
   } catch (err) {
-    state.status = `旋转失败：${err instanceof Error ? err.message : err}`
+    state.status = `${tx('翻转失败：', 'Flip failed: ')}${err instanceof Error ? err.message : err}`
+  } finally {
+    state.cropPending = false
   }
 }
 

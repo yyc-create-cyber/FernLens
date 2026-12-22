@@ -14,15 +14,14 @@ import { useEditor, imagePicked, pickDofFocusAt, setStampSourcePt, stampBrushRad
          constrainCropRect, setLinearMaskAngle, activeMaskShape,
          maskOverlayVisible,
          confirmPolygonMask, cancelPolygonDrawing, undoPolygonPoint, clearPolygonPoints,
-         setViewEdge, requestDetail } from '@/stores/editor'
+         setViewEdge, requestDetail, setShowHistogramOverlay } from '@/stores/editor'
 import Icon from '@/components/Icon'
-import { t } from '@/lib/i18n'
-import { effectiveMode, getCanvasPalette, isGlassTheme, themeId } from '@/lib/theme'
+import Histogram from '@/components/Histogram.vue'
+import { t, tx } from '@/lib/i18n'
+import { getCanvasPalette, isDarkTheme, themeId } from '@/lib/theme'
 import type { MaskShape, MaskState } from '@/api/types'
 
-const props = withDefaults(defineProps<{ sidebarOverlayWidth?: number }>(), {
-  sidebarOverlayWidth: 0,
-})
+const emit = defineEmits<{ open: [] }>()
 
 const store = useEditor()
 const wrap = ref<HTMLDivElement | null>(null)
@@ -31,7 +30,7 @@ const canvas = ref<HTMLCanvasElement | null>(null)
 function visibleWidth(): number {
   const el = wrap.value
   if (!el) return 0
-  return Math.max(40, el.clientWidth - (props.sidebarOverlayWidth || 0))
+  return Math.max(40, el.clientWidth)
 }
 
 const view = reactive({ manual: false, zoom: 1, x: 0, y: 0 })
@@ -1040,10 +1039,6 @@ function redraw(): void {
   if (!d) return
   const { z, ox, oy } = curTransform()
   const vw = visibleWidth()
-  const fit = fitScale()
-  const isZoomedIn = view.manual && z > fit * 1.005
-  const overlapsSidebar = view.manual && (ox + d.w * z > vw + 1)
-  const showSidebarBlur = props.sidebarOverlayWidth > 0 && store.enhancedGlass && isGlassTheme.value && (isZoomedIn || overlapsSidebar)
 
   zoomPct.value = Math.round(z * 100)
   reportViewEdge(z, vw, ch, dpr)
@@ -1051,45 +1046,20 @@ function redraw(): void {
   ctx.imageSmoothingEnabled = z < 2 || d.bmp.width < d.w * z - 1
   ctx.imageSmoothingQuality = 'high'
 
-  const drawMainPhoto = () => {
-    if (store.editMode === 'crop' && store.cropAngle) {
-      const c = imgToScreen(d.w / 2, d.h / 2)
-      ctx.save()
-      ctx.translate(c.x, c.y)
-      ctx.rotate(-store.cropAngle * Math.PI / 180)
-      ctx.drawImage(d.bmp, -d.w * z / 2, -d.h * z / 2, d.w * z, d.h * z)
-      ctx.restore()
-    } else {
-      ctx.drawImage(d.bmp, ox, oy, d.w * z, d.h * z)
-    }
-  }
-
-  // 主可视区：清晰渲染图像
-  ctx.save()
-  ctx.beginPath()
-  ctx.rect(0, 0, vw, ch)
-  ctx.clip()
-  drawMainPhoto()
-  ctx.restore()
-
-  // 毛玻璃效果增强：图片放大且为 Glass 或 Dream 毛玻璃外观时，在侧栏覆盖区域显示高斯虚化处理过的被盖住图片部分
-  if (showSidebarBlur && cw > vw) {
+  if (store.editMode === 'crop' && store.cropAngle) {
+    const c = imgToScreen(d.w / 2, d.h / 2)
     ctx.save()
-    ctx.beginPath()
-    ctx.rect(vw, 0, cw - vw, ch)
-    ctx.clip()
-    if ('filter' in ctx) ctx.filter = 'blur(22px) saturate(1.25)'
-    drawMainPhoto()
-    ctx.filter = 'none'
+    ctx.translate(c.x, c.y)
+    ctx.rotate(-store.cropAngle * Math.PI / 180)
+    ctx.drawImage(d.bmp, -d.w * z / 2, -d.h * z / 2, d.w * z, d.h * z)
     ctx.restore()
+  } else {
+    ctx.drawImage(d.bmp, ox, oy, d.w * z, d.h * z)
   }
 
-  // Subtle frame border so light-themed white photos on white canvas have clear edges
-  if (effectiveMode.value === 'light') {
+  // Subtle 1px frame border on light themes so bright photos keep crisp edges
+  if (!isDarkTheme.value) {
     ctx.save()
-    ctx.beginPath()
-    ctx.rect(0, 0, vw, ch)
-    ctx.clip()
     ctx.strokeStyle = pal.curveBorder
     ctx.lineWidth = 1
     ctx.strokeRect(ox - 0.5, oy - 0.5, d.w * z + 1, d.h * z + 1)
@@ -1633,7 +1603,7 @@ watch(() => store.zoomCommand.seq, () => {
   else if (cmd.action === 'out') zoomStep(0.8)
   else if (cmd.action === 'pct') zoomToScale((cmd.value || 100) / 100)
 })
-watch(() => [themeId.value, store.enhancedGlass, props.sidebarOverlayWidth, store.stampSize, store.stampFeather, store.stampSourcePt, store.stampPickingSource, store.dofFocusPt, store.dofPicking, store.aiStudioOpen, store.aiChatOpen, store.aiWindowTab], () => redraw())
+watch(() => [themeId.value, store.stampSize, store.stampFeather, store.stampSourcePt, store.stampPickingSource, store.dofFocusPt, store.dofPicking, store.aiStudioOpen, store.aiChatOpen, store.aiWindowTab], () => redraw())
 watch(() => [store.editMode, store.maskSelected, store.maskSubSelected, store.maskOverlay,
             store.maskAdjusting, store.activeTab, store.polyDrawing,
             store.maskHover, store.maskReveal, store.cropRect, store.cropAngle, store.comparing],
@@ -1672,29 +1642,46 @@ const cursorClass = computed(() => {
       @contextmenu.prevent
     />
 
-    <div v-if="themeId === 'glass-dark'" class="vignette" />
-
-    <div v-if="store.loaded && store.editMode === 'mask' && store.polyDrawing" class="poly-bar"
-         :style="{ left: `calc(50% - ${(sidebarOverlayWidth || 0) / 2}px)` }">
-      <span class="poly-count">{{ t('mask.polyStatus', { n: activePolyPoints }) }}</span>
-      <button class="mini" :disabled="activePolyPoints === 0" @click="undoPolygonPoint()">{{ t('mask.polyUndo') }}</button>
-      <button class="mini" :disabled="activePolyPoints === 0" @click="clearPolygonPoints()">{{ t('mask.polyClear') }}</button>
-      <button class="mini solid" :disabled="activePolyPoints < 3" @click="confirmPolygonMask()">{{ t('mask.polyConfirm') }}</button>
-      <button class="mini" @click="cancelPolygonDrawing()">{{ t('mask.polyCancel') }}</button>
+    <div v-if="store.showHistogramOverlay" class="hist-overlay" role="region" :aria-label="tx('直方图', 'Histogram')">
+      <div class="hist-overlay-head">
+        <span class="hist-overlay-title">{{ tx('直方图', 'Histogram') }}</span>
+        <button
+          type="button"
+          class="hist-overlay-close"
+          :aria-label="tx('关闭直方图', 'Hide Histogram')"
+          :title="tx('关闭直方图', 'Hide Histogram')"
+          @click="setShowHistogramOverlay(false)"
+        >
+          <Icon name="close" :size="11" />
+        </button>
+      </div>
+      <Histogram :hist="store.histogram" />
     </div>
 
-    <div v-if="store.loaded" class="zoom-bar" :style="{ right: `${(sidebarOverlayWidth || 0) + 16}px` }">
-      <button class="mini" :title="`${t('app.zoomFit')} (0)`" @click="zoomFit">{{ t('app.zoomFit') }}</button>
-      <button class="mini" title="1:1 (1)" @click="zoomOneToOne">100%</button>
+    <div v-if="store.loaded && store.editMode === 'mask' && store.polyDrawing" class="poly-bar">
+      <span class="poly-count">{{ t('mask.polyStatus', { n: activePolyPoints }) }}</span>
+      <button type="button" class="mini" :disabled="activePolyPoints === 0" @click="undoPolygonPoint()">{{ t('mask.polyUndo') }}</button>
+      <button type="button" class="mini" :disabled="activePolyPoints === 0" @click="clearPolygonPoints()">{{ t('mask.polyClear') }}</button>
+      <button type="button" class="mini solid" :disabled="activePolyPoints < 3" @click="confirmPolygonMask()">{{ t('mask.polyConfirm') }}</button>
+      <button type="button" class="mini" @click="cancelPolygonDrawing()">{{ t('mask.polyCancel') }}</button>
+    </div>
+
+    <div v-if="store.loaded" class="zoom-bar">
+      <button type="button" class="mini" :title="`${t('app.zoomFit')} (0)`" @click="zoomFit">{{ t('app.zoomFit') }}</button>
+      <button type="button" class="mini" title="1:1 (1)" @click="zoomOneToOne">100%</button>
       <span class="zoom-val num">{{ zoomPct }}%</span>
     </div>
 
-    <div v-if="!store.loaded" class="viewport-hint" :style="{ paddingRight: `${sidebarOverlayWidth || 0}px` }">
+    <div v-if="!store.loaded" class="viewport-hint">
       <div class="hint-mark">
-        <Icon name="image" :size="30" :stroke="1.1" />
+        <Icon name="image" :size="26" :stroke="1.35" />
       </div>
       <p class="hint-title">FernLens</p>
       <p class="hint-sub">{{ t('app.dropTitle') }}</p>
+      <button type="button" class="btn solid hint-open" @click="emit('open')">
+        <Icon name="open" :size="14" />
+        <span>{{ t('app.pickBtn') }}</span>
+      </button>
       <div class="hint-keys">
         <span><b class="kbd">Ctrl</b><b class="kbd">O</b> {{ t('app.open') }}</span>
         <span><b class="kbd">\</b> {{ t('app.compareHold') }}</span>
@@ -1712,26 +1699,61 @@ const cursorClass = computed(() => {
   overflow: hidden;
   background: var(--bg-canvas);
 }
-canvas {
+.viewport > canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   touch-action: none;
 }
-.cursor-grab canvas { cursor: grab; }
-.cursor-grab canvas:active { cursor: grabbing; }
-.cursor-cross canvas { cursor: crosshair; }
-.cursor-mode canvas { cursor: crosshair; }
-.cursor-stamp canvas { cursor: none; }
+.cursor-grab > canvas { cursor: grab; }
+.cursor-grab > canvas:active { cursor: grabbing; }
+.cursor-cross > canvas { cursor: crosshair; }
+.cursor-mode > canvas { cursor: crosshair; }
+.cursor-stamp > canvas { cursor: none; }
 
-/* 暗角：给画面一个轻微的“取景器”包裹感，不参与交互 */
-.vignette {
+/* 图片上方持续显示的直方图浮层 */
+.hist-overlay {
   position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(120% 100% at 50% 45%,
-    rgba(0, 0, 0, 0) 52%, rgba(0, 0, 0, 0.34) 100%);
+  top: 12px;
+  right: 14px;
+  width: 236px;
+  padding: 6px 8px 8px;
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  z-index: 6;
+  user-select: none;
+}
+.hist-overlay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.hist-overlay-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.hist-overlay-close {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+.hist-overlay-close:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
 }
 
 /* 右下角缩放条 */
@@ -1743,20 +1765,16 @@ canvas {
   align-items: center;
   gap: 4px;
   padding: 4px 7px 4px 5px;
-  border-radius: 10px;
-  background: var(--glass-bg);
-  box-shadow: inset 0 0 0 1px var(--line-2), var(--glass-shadow);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
   user-select: none;
 }
 .zoom-val {
   min-width: 44px;
   text-align: right;
-  font-family: var(--font-display);
-  font-size: 10.5px;
-  color: var(--text-2);
-  letter-spacing: 0.04em;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
   padding-right: 4px;
 }
 
@@ -1768,23 +1786,22 @@ canvas {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 9px;
-  border-radius: 10px;
-  background: var(--glass-bg);
-  box-shadow: inset 0 0 0 1px var(--line-2), var(--glass-shadow);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  padding: 5px 8px;
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
   user-select: none;
 }
 .poly-count {
-  font-size: 11px;
-  color: var(--text-2);
+  font-size: 12px;
+  color: var(--ink-secondary);
   padding: 0 4px;
   white-space: nowrap;
 }
 .poly-bar .mini.solid {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--accent-on-primary);
 }
 .poly-bar .mini.solid:disabled {
   opacity: 0.4;
@@ -1798,44 +1815,50 @@ canvas {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  color: var(--text-3);
+  gap: 4px;
+  color: var(--ink-muted);
   user-select: none;
   pointer-events: none;
-  animation: fade-in 0.3s var(--ease);
+  animation: fade-in 0.18s var(--ease);
 }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 .hint-mark {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 62px;
-  height: 62px;
-  margin-bottom: 14px;
-  border-radius: 18px;
-  background: var(--surface-1);
-  box-shadow: inset 0 0 0 1px var(--line);
-  color: var(--text-3);
+  width: 52px;
+  height: 52px;
+  margin-bottom: 10px;
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--ink-secondary);
 }
 .hint-title {
   margin: 0;
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 600;
-  letter-spacing: 5px;
-  color: var(--text-2);
+  letter-spacing: -0.01em;
+  color: var(--ink-primary);
 }
 .hint-sub {
-  margin: 6px 0 0;
-  font-size: 11.5px;
-  color: var(--text-3);
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+.hint-open {
+  pointer-events: auto;
+  margin-top: 14px;
+  height: 32px;
+  padding: 0 14px;
 }
 .hint-keys {
   display: flex;
   gap: 16px;
-  margin-top: 22px;
-  font-size: 10.5px;
-  color: var(--text-3);
+  margin-top: 18px;
+  font-size: 12px;
+  color: var(--ink-muted);
 }
-.hint-keys span { display: inline-flex; align-items: center; gap: 4px; }
-.hint-keys .kbd { font-weight: 400; }
+.hint-keys span { display: inline-flex; align-items: center; gap: 5px; }
+.hint-keys .kbd { font-weight: 500; }
 </style>

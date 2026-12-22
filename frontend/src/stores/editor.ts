@@ -123,14 +123,13 @@ function persistCustomFilters(): void {
   } catch { /* 忽略配额错误 */ }
 }
 
-const ENHANCED_GLASS_KEY = 'fernlens.enhanced-glass'
-function loadEnhancedGlass(): boolean {
+const HISTOGRAM_OVERLAY_KEY = 'fernlens.histogram-overlay'
+function loadHistogramOverlay(): boolean {
   try {
-    const raw = localStorage.getItem(ENHANCED_GLASS_KEY)
-    if (raw === '0' || raw === 'false') return false
-    return true
+    const raw = localStorage.getItem(HISTOGRAM_OVERLAY_KEY)
+    return raw === '1' || raw === 'true'
   } catch {
-    return true
+    return false
   }
 }
 
@@ -191,8 +190,7 @@ const state = reactive({
   aiChatOpen: false,
   aiWindowTab: 'chat' as 'chat' | 'image',
   aiBusy: null as AiMaskTarget | null,
-  // 视图选项：毛玻璃效果增强（深/浅色玻璃外观下放大图片时，在侧栏下方显示高斯虚化后的被遮挡图片区域）
-  enhancedGlass: loadEnhancedGlass(),
+  showHistogramOverlay: loadHistogramOverlay(),
   zoomCommand: { action: 'fit' as 'fit' | 'one' | 'in' | 'out' | 'pct', value: 100, seq: 0 },
   // 本地像素级引擎（SAM2 + U2Net + Depth Anything V2）
   localAI: null as LocalModelsStatus | null,
@@ -388,10 +386,10 @@ export function closeAiChat(): void {
   state.aiChatOpen = false
 }
 
-export function setEnhancedGlass(on: boolean): void {
-  state.enhancedGlass = on
+export function setShowHistogramOverlay(on: boolean): void {
+  state.showHistogramOverlay = on
   try {
-    localStorage.setItem(ENHANCED_GLASS_KEY, on ? '1' : '0')
+    localStorage.setItem(HISTOGRAM_OVERLAY_KEY, on ? '1' : '0')
   } catch { /* ignore */ }
 }
 

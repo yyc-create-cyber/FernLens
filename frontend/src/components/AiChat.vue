@@ -775,7 +775,7 @@ onBeforeUnmount(() => {
 .ai-chat {
   position: fixed;
   right: 14px;
-  top: 72px;
+  top: 48px;
   bottom: 36px;
   z-index: 30;
   width: 396px;
@@ -783,11 +783,9 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--glass-modal);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--glass-border);
-  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-3);
   box-shadow: var(--glass-modal-shadow);
   overflow: visible;
 }
@@ -1082,11 +1080,9 @@ onBeforeUnmount(() => {
   bottom: calc(100% + 2px);
   z-index: 45;
   padding: 12px 13px;
-  border-radius: 14px;
-  background: var(--glass-popover);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--glass-border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
   box-shadow: var(--glass-modal-shadow);
   animation: pop-up 0.14s var(--ease);
 }
@@ -1269,22 +1265,20 @@ onBeforeUnmount(() => {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--text-3);
+  background: var(--ink-muted);
   flex: none;
-  transition: background 0.18s var(--ease), box-shadow 0.18s var(--ease);
+  transition: background-color 0.14s var(--ease);
 }
 .ac-pill-btn.think-active .think-dot {
-  background: #16a34a;
-  box-shadow: 0 0 6px rgba(22, 163, 74, 0.55);
+  background: var(--status-ok-ink);
 }
 .ac-pill-btn.think-max {
-  border-color: rgba(2, 132, 199, 0.5);
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.14), rgba(0, 116, 255, 0.16));
-  color: var(--text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--ink-primary);
 }
 .ac-pill-btn.think-max .think-dot {
-  background: #0ea5e9;
-  box-shadow: 0 0 8px rgba(14, 165, 233, 0.85);
+  background: var(--accent-primary);
 }
 
 .ac-composer-send { flex: none; }
@@ -1296,17 +1290,16 @@ onBeforeUnmount(() => {
   width: 28px;
   height: 28px;
   border: 0;
-  border-radius: 50%;
+  border-radius: var(--r-2);
   cursor: pointer;
-  transition: transform 0.13s var(--ease), opacity 0.13s var(--ease);
+  transition: background-color 0.14s var(--ease), opacity 0.14s var(--ease);
 }
 .ac-send-btn {
   background: var(--solid-bg);
   color: var(--solid-text);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
 }
-.ac-send-btn:hover:not(:disabled) { transform: scale(1.06); }
-.ac-send-btn:disabled { opacity: 0.32; cursor: default; }
-.ac-stop-btn { background: var(--surface-2); border: 1px solid var(--line-2); }
-.stop-sq { width: 9px; height: 9px; border-radius: 2px; background: var(--text); }
+.ac-send-btn:hover:not(:disabled) { background: var(--solid-bg-hi); }
+.ac-send-btn:disabled { opacity: 0.36; cursor: not-allowed; }
+.ac-stop-btn { background: var(--surface-2); border: 1px solid var(--border-default); }
+.stop-sq { width: 9px; height: 9px; border-radius: 2px; background: var(--ink-primary); }
 </style>

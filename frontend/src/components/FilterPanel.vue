@@ -216,10 +216,9 @@ async function onFileChosen(e: Event): Promise<void> {
   align-items: center;
   gap: 6px;
   margin: 14px 0 8px;
-  font-size: 10.5px;
-  letter-spacing: 0.6px;
-  color: var(--text-3);
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
 }
 .sec-count {
   padding: 0 5px;

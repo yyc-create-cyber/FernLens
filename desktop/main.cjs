@@ -89,7 +89,7 @@ function createWindow(url, token) {
     height: 940,
     minWidth: 1100,
     minHeight: 700,
-    backgroundColor: '#101014',
+    backgroundColor: '#f7f1db',
     title: 'FernLens',
     icon: fs.existsSync(path.join(__dirname, '..', 'build', 'icon.png'))
       ? path.join(__dirname, '..', 'build', 'icon.png')

@@ -5,7 +5,6 @@
  *  图片放大后被侧栏盖住的部分会进行高斯虚化渲染并透出在毛玻璃之后。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { NDropdown, NConfigProvider } from 'naive-ui'
-import TabBar from '@/components/TabBar.vue'
 import TopMenuBar from '@/components/TopMenuBar.vue'
 import Viewport from '@/components/Viewport.vue'
 import VideoBar from '@/components/VideoBar.vue'
@@ -29,7 +28,7 @@ import PreferencesModal from '@/components/PreferencesModal.vue'
 import Icon from '@/components/Icon'
 import { HINT } from '@/lib/hints'
 import { t, tx } from '@/lib/i18n'
-import { isGlassTheme, naiveTheme, naiveThemeOverrides } from '@/lib/theme'
+import { naiveTheme, naiveThemeOverrides } from '@/lib/theme'
 import {
   useEditor, resetAll, notifyChanged, notifyCommitted,
   saveBrowser, cancelPick, deletePicker,
@@ -45,8 +44,6 @@ import {
 } from '@/stores/editor'
 import type { EditorTab } from '@/stores/editor'
 import { native, openDesktop, saveDesktop, saveDesktopToPath } from '@/api/client'
-
-const SIDEBAR_WIDTH = 348
 
 const store = useEditor()
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -119,10 +116,6 @@ watch(() => store.sidebarSectionSeq, () => {
     map[sec]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   })
 })
-
-// 毛玻璃效果增强：仅毛玻璃外观且开启选项时，侧栏覆盖在视口右侧上方
-const enhancedGlassOverlay = computed(() => store.enhancedGlass && isGlassTheme.value)
-const overlaySidebarWidth = computed(() => (enhancedGlassOverlay.value ? SIDEBAR_WIDTH : 0))
 
 // ---- 面板目标（选中蒙版 → 局部参数）----
 const target = computed(() => targetAdj())
@@ -398,10 +391,7 @@ onBeforeUnmount(() => {
       <input ref="videoInput" type="file" accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v,.flv,.wmv" hidden multiple
              @change="onVideoChosen" />
 
-      <!-- 顶栏上方多标签页条（互相独立不打扰） -->
-      <TabBar />
-
-      <!-- macOS 风格顶栏菜单（应用 / 文件 / 视图 / 图片调整 / AI功能） -->
+      <!-- 统一单行顶栏（菜单选项 + 同行简洁矩形标签页） -->
       <TopMenuBar
         @open="onOpenClick"
         @open-video="onOpenVideoClick"
@@ -419,21 +409,21 @@ onBeforeUnmount(() => {
 
       <!-- 裁剪与旋转条 -->
       <div v-if="cropActive" class="subbar">
-        <button class="btn outline" :disabled="store.cropPending" :title="t('crop.rotateL')" @click="rotate90(false)">
+        <button type="button" class="btn outline" :disabled="store.cropPending" :title="t('crop.rotateL')" @click="rotate90(false)">
           <Icon name="rotateL" :size="13" /> {{ tx('左转', '90° L') }}
         </button>
-        <button class="btn outline" :disabled="store.cropPending" :title="t('crop.rotateR')" @click="rotate90(true)">
+        <button type="button" class="btn outline" :disabled="store.cropPending" :title="t('crop.rotateR')" @click="rotate90(true)">
           <Icon name="rotateR" :size="13" /> {{ tx('右转', '90° R') }}
         </button>
-        <button class="btn icon outline" :disabled="store.cropPending" :title="t('crop.flipH')" @click="flipImage(true)">
+        <button type="button" class="btn icon outline" :disabled="store.cropPending" :title="t('crop.flipH')" @click="flipImage(true)">
           <Icon name="flipH" :size="13" />
         </button>
-        <button class="btn icon outline" :disabled="store.cropPending" :title="t('crop.flipV')" @click="flipImage(false)">
+        <button type="button" class="btn icon outline" :disabled="store.cropPending" :title="t('crop.flipV')" @click="flipImage(false)">
           <Icon name="flipV" :size="13" />
         </button>
         <NDropdown :options="aspectOptions" trigger="click"
                    @select="(k: string) => setCropAspect(k)">
-          <button class="btn outline">{{ t('crop.ratio') }} · {{ aspectLabel }} <Icon name="chevron" :size="12" /></button>
+          <button type="button" class="btn outline">{{ t('crop.ratio') }} · {{ aspectLabel }} <Icon name="chevron" :size="12" /></button>
         </NDropdown>
         <div class="sub-slider">
           <MiniSlider :label="t('crop.angle')" :hint="HINT.cropAngle" :value="store.cropAngle"
@@ -443,24 +433,24 @@ onBeforeUnmount(() => {
         </div>
         <span class="grow" />
         <span class="sub-hint"><span class="kbd">Enter</span> {{ t('crop.apply') }} · <span class="kbd">Esc</span> {{ t('crop.done') }}</span>
-        <button class="btn" :disabled="store.cropPending" @click="resetCropBox">{{ t('crop.reset') }}</button>
-        <button class="btn solid" :disabled="store.cropPending" @click="applyCrop">{{ t('crop.apply') }}</button>
-        <button class="btn" @click="cancelCrop">{{ t('crop.done') }}</button>
+        <button type="button" class="btn" :disabled="store.cropPending" @click="resetCropBox">{{ t('crop.reset') }}</button>
+        <button type="button" class="btn solid" :disabled="store.cropPending" @click="applyCrop">{{ t('crop.apply') }}</button>
+        <button type="button" class="btn" @click="cancelCrop">{{ t('crop.done') }}</button>
       </div>
 
       <!-- 舞台 + 面板 -->
       <div class="body">
         <div class="stage">
-          <Viewport :sidebar-overlay-width="overlaySidebarWidth" />
-          <div v-if="store.mediaType === 'video'" class="videobar-wrap" :style="{ paddingRight: `${overlaySidebarWidth}px` }">
+          <Viewport @open="onOpenClick" />
+          <div v-if="store.mediaType === 'video'" class="videobar-wrap">
             <VideoBar />
           </div>
-          <div class="filmstrip-wrap" :style="{ paddingRight: `${overlaySidebarWidth}px` }">
+          <div class="filmstrip-wrap">
             <Filmstrip />
           </div>
         </div>
 
-        <aside class="side" :class="{ 'overlay-glass': enhancedGlassOverlay }">
+        <aside class="side">
           <div class="side-head">
             <Histogram :hist="store.histogram" />
           </div>
@@ -644,54 +634,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  background: var(--bg);
-  color: var(--text);
+  background: var(--bg-window);
+  color: var(--ink-primary);
   overflow: hidden;
-}
-
-/* Rich ambient blue-cyan layer behind the frosted-glass topbar, sidebar & statusbar */
-:global(:root[data-theme="glass-light"]) .app {
-  background:
-    radial-gradient(560px 140px at 14% 0%, rgba(56, 189, 248, 0.38), transparent 70%),
-    radial-gradient(620px 160px at 56% 0%, rgba(125, 211, 252, 0.32), transparent 72%),
-    radial-gradient(540px 220px at 92% 6%, rgba(59, 130, 246, 0.34), transparent 72%),
-    radial-gradient(440px 380px at 94% 46%, rgba(56, 189, 248, 0.28), transparent 72%),
-    radial-gradient(460px 340px at 90% 88%, rgba(96, 165, 250, 0.32), transparent 72%),
-    radial-gradient(520px 120px at 50% 100%, rgba(147, 197, 253, 0.28), transparent 72%),
-    #ffffff;
-}
-:global(:root[data-theme="glass-dark"]) .app {
-  background:
-    radial-gradient(560px 140px at 14% 0%, rgba(37, 99, 235, 0.42), transparent 70%),
-    radial-gradient(620px 160px at 56% 0%, rgba(14, 165, 233, 0.30), transparent 72%),
-    radial-gradient(540px 220px at 92% 6%, rgba(29, 78, 216, 0.46), transparent 72%),
-    radial-gradient(440px 380px at 94% 46%, rgba(30, 64, 175, 0.38), transparent 72%),
-    radial-gradient(460px 340px at 90% 88%, rgba(37, 99, 235, 0.34), transparent 72%),
-    radial-gradient(520px 120px at 50% 100%, rgba(29, 78, 216, 0.28), transparent 72%),
-    #000000;
-}
-:global(:root[data-theme="dream-dark"]) .app {
-  background:
-    radial-gradient(580px 200px at 12% 0%, rgba(56, 189, 248, 0.34), transparent 72%),
-    radial-gradient(600px 240px at 52% 0%, rgba(244, 114, 182, 0.30), transparent 72%),
-    radial-gradient(520px 280px at 92% 10%, rgba(236, 72, 153, 0.36), transparent 72%),
-    radial-gradient(460px 360px at 92% 64%, rgba(56, 189, 248, 0.30), transparent 72%),
-    radial-gradient(540px 160px at 45% 100%, rgba(244, 114, 182, 0.24), transparent 72%),
-    #0e0c1f;
-}
-:global(:root[data-theme="dream-light"]) .app {
-  background:
-    radial-gradient(580px 200px at 14% 0%, rgba(125, 211, 252, 0.44), transparent 72%),
-    radial-gradient(620px 220px at 56% 0%, rgba(249, 168, 212, 0.42), transparent 72%),
-    radial-gradient(540px 260px at 92% 12%, rgba(244, 114, 182, 0.34), transparent 72%),
-    radial-gradient(460px 360px at 92% 66%, rgba(125, 211, 252, 0.36), transparent 72%),
-    radial-gradient(540px 160px at 48% 100%, rgba(249, 168, 212, 0.34), transparent 72%),
-    #fdf6fc;
 }
 
 .toast-banner {
   position: fixed;
-  top: 72px;
+  top: 48px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 80;
@@ -700,31 +650,31 @@ onBeforeUnmount(() => {
   gap: 10px;
   max-width: min(560px, 90vw);
   padding: 8px 12px 8px 14px;
-  border-radius: 10px;
-  background: var(--glass-popover);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--accent-line);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
   box-shadow: var(--glass-modal-shadow);
-  color: var(--text);
-  font-size: 12px;
+  color: var(--ink-primary);
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  animation: slide-down 0.16s var(--ease);
+  animation: slide-down 0.14s var(--ease);
 }
 .toast-banner.warn {
-  border-color: rgba(245, 158, 11, 0.55);
-  color: var(--warn);
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn-ink);
+  color: var(--status-warn-ink);
 }
 .toast-banner.error {
-  border-color: rgba(248, 113, 113, 0.6);
-  color: var(--danger);
+  background: var(--status-err-bg);
+  border-color: var(--status-err-ink);
+  color: var(--status-err-ink);
 }
 .toast-x {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--r-1);
   background: transparent;
   color: currentColor;
   display: inline-flex;
@@ -733,19 +683,18 @@ onBeforeUnmount(() => {
   cursor: pointer;
   opacity: 0.75;
 }
-.toast-x:hover { opacity: 1; }
+.toast-x:hover { opacity: 1; background: var(--bg-hover); }
 
 .pulse {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
-  animation: pulse 1.5s var(--ease) infinite;
+  background: var(--accent-primary);
+  animation: pulse 1.4s var(--ease) infinite;
 }
 @keyframes pulse {
-  0% { box-shadow: 0 0 0 0 var(--accent-soft); }
-  70% { box-shadow: 0 0 0 7px transparent; }
-  100% { box-shadow: 0 0 0 0 transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 .grow { flex: 1; min-width: 8px; }
 
@@ -755,15 +704,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
-  min-height: 42px;
+  gap: 8px;
+  min-height: 40px;
   padding: 4px 16px;
-  background: var(--glass-sub);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-bottom: 1px solid var(--line);
+  background: var(--bg-surface-subtle);
+  border-bottom: 1px solid var(--border-subtle);
   z-index: 3;
-  animation: slide-down 0.16s var(--ease);
+  animation: slide-down 0.14s var(--ease);
 }
 @keyframes slide-down {
   from { opacity: 0; transform: translateY(-4px); }
@@ -771,7 +718,7 @@ onBeforeUnmount(() => {
 }
 .sub-slider { width: 200px; }
 .sub-slider.sm { width: 158px; }
-.sub-hint { font-size: 10.5px; color: var(--text-3); }
+.sub-hint { font-size: 11.5px; color: var(--ink-muted); }
 
 /* ---------- 主体 ---------- */
 .body {
@@ -796,55 +743,28 @@ onBeforeUnmount(() => {
 /* ---------- 右侧面板 ---------- */
 .side {
   flex: none;
-  width: 348px;
+  width: 360px;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-left: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-subtle);
   z-index: 6;
-}
-.side.overlay-glass {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  backdrop-filter: blur(28px) saturate(1.85);
-  -webkit-backdrop-filter: blur(28px) saturate(1.85);
-}
-:global(:root[data-theme="glass-dark"]) .side.overlay-glass {
-  background: rgba(10, 26, 62, 0.44);
-}
-:global(:root[data-theme="glass-light"]) .side.overlay-glass {
-  background: rgba(218, 238, 255, 0.46);
-}
-:global(:root[data-theme="dream-dark"]) .side.overlay-glass {
-  background: rgba(28, 22, 58, 0.42);
-}
-:global(:root[data-theme="dream-light"]) .side.overlay-glass {
-  background: rgba(244, 232, 254, 0.44);
 }
 
 .side-head {
   flex: none;
   padding: 12px 16px 10px;
-  background: radial-gradient(120% 100% at 50% 0%, var(--accent-soft), transparent 72%);
+  border-bottom: 1px solid var(--border-subtle);
 }
-:global(:root[data-theme="lightroom"]) .side-head,
-:global(:root[data-theme="solarized-dark"]) .side-head,
-:global(:root[data-theme="solarized-light"]) .side-head {
-  background: none;
-}
+
 .tabs {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 0 8px;
-  border-bottom: 1px solid var(--line);
+  gap: 0;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--border-subtle);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -852,45 +772,43 @@ onBeforeUnmount(() => {
 .tab {
   position: relative;
   flex: 1 0 auto;
-  height: 32px;
+  height: 34px;
   padding: 0 3px;
   border: 0;
   background: transparent;
-  color: var(--text-3);
-  font-size: 10.5px;
-  letter-spacing: 0.01em;
+  color: var(--ink-muted);
+  font-size: 11px;
   white-space: nowrap;
   cursor: pointer;
   transition: color 0.14s var(--ease), opacity 0.14s var(--ease);
 }
-.tab:hover:not(:disabled) { color: var(--text-2); }
-.tab.on { color: var(--text); font-weight: 600; }
+.tab:hover:not(:disabled) { color: var(--ink-primary); }
+.tab.on { color: var(--ink-primary); font-weight: 600; }
 .tab.disabled,
 .tab:disabled {
-  opacity: 0.34;
+  opacity: 0.36;
   cursor: not-allowed;
 }
 .tab.on::after {
   content: "";
   position: absolute;
-  left: 50%;
+  left: 6px;
+  right: 6px;
   bottom: 0;
-  width: 18px;
   height: 2px;
-  margin-left: -9px;
-  border-radius: 2px;
-  background: var(--accent);
+  border-radius: 1px;
+  background: var(--accent-primary);
 }
 .side-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 16px 22px;
+  padding: 14px 16px 24px;
 }
 
 .stack { display: flex; flex-direction: column; }
 
-/* 侧栏折叠分区（光线含蒙版、颜色含取色与分级） */
+/* 侧栏折叠分区 */
 .sec-stack {
   display: flex;
   flex-direction: column;
@@ -901,7 +819,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 8px;
   padding-bottom: 12px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .acc-sec:last-child {
   border-bottom: 0;
@@ -912,34 +830,33 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 3px 2px;
+  padding: 4px 2px;
   border: 0;
   background: transparent;
-  color: var(--text-2);
-  font-size: 11px;
+  color: var(--ink-primary);
+  font-size: 12.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
   cursor: pointer;
   text-align: left;
   transition: color 0.14s var(--ease);
 }
-.acc-head:hover { color: var(--text); }
+.acc-head:hover { color: var(--accent-primary); }
 .acc-caret {
   display: inline-block;
   font-size: 10px;
-  color: var(--text-3);
-  transition: transform 0.15s var(--ease);
+  color: var(--ink-muted);
+  transition: transform 0.14s var(--ease);
 }
 .acc-caret.open { transform: rotate(90deg); }
 .acc-title { flex: 1; }
 .acc-badge {
   padding: 0 6px;
-  height: 16px;
-  line-height: 16px;
-  border-radius: 99px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: var(--r-1);
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 10px;
+  font-size: 11px;
 }
 .acc-body {
   display: flex;
@@ -952,21 +869,22 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
-  padding: 8px 11px;
+  padding: 8px 10px;
   border-radius: var(--r-2);
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
+  border: 1px solid var(--accent-line);
 }
 .banner-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent-primary);
   flex: none;
 }
 .banner-text {
   flex: 1;
-  font-size: 11.5px;
+  min-width: 0;
+  font-size: 12px;
   color: var(--accent-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -979,17 +897,17 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 56px 10px;
-  color: var(--text-3);
+  padding: 56px 12px;
+  color: var(--ink-muted);
   text-align: center;
 }
-.pane-empty p { margin: 6px 0 0; font-size: 13px; color: var(--text-2); letter-spacing: 0.02em; }
-.pane-empty span { font-size: 11px; color: var(--text-3); }
+.pane-empty p { margin: 6px 0 0; font-size: 13px; font-weight: 500; color: var(--ink-primary); }
+.pane-empty span { font-size: 12px; color: var(--ink-secondary); }
 .pane-tip {
-  margin: 10px 0 0;
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: var(--text-3);
+  margin: 12px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
 }
 
 /* ---------- 状态栏 ---------- */
@@ -1000,17 +918,14 @@ onBeforeUnmount(() => {
   gap: 14px;
   height: 28px;
   padding: 0 16px;
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-top: 1px solid var(--line);
-  font-size: 10.5px;
-  letter-spacing: 0.03em;
-  color: var(--text-2);
+  background: var(--bg-titlebar);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
   z-index: 8;
 }
-.dim { color: var(--text-3); }
-.msg { color: var(--text-2); }
+.dim { color: var(--ink-muted); }
+.msg { color: var(--ink-secondary); }
 
 /* ---------- 拖放遮罩 ---------- */
 .dropzone {
@@ -1020,23 +935,21 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.55);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(24, 24, 24, 0.32);
   pointer-events: none;
 }
 .dropzone-inner {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 38px 52px;
-  border-radius: 18px;
-  border: 1px dashed var(--accent-line);
-  background: var(--glass-modal);
-  color: var(--accent-text);
-  font-size: 13px;
-  letter-spacing: 0.04em;
-  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
+  gap: 10px;
+  padding: 32px 44px;
+  border-radius: var(--r-3);
+  border: 1.5px dashed var(--accent-primary);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: var(--glass-modal-shadow);
 }
 </style>

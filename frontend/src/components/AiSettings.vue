@@ -1382,10 +1382,8 @@ async function onSavePrefs(): Promise<void> {
   height: min(690px, 89vh);
   display: flex;
   flex-direction: column;
-  background: var(--glass-modal);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--glass-border);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
   border-radius: var(--r-3);
   box-shadow: var(--glass-modal-shadow);
   overflow: hidden;

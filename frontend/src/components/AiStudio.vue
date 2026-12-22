@@ -470,15 +470,15 @@ function undoMatch(): void {
 <style scoped>
 .studio-drawer {
   position: fixed;
-  right: 362px;
+  right: 356px;
   bottom: 36px;
   z-index: 32;
   width: min(392px, calc(100vw - 380px));
   max-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  border: 1px solid var(--glass-border);
+  border-radius: var(--r-3);
+  border: 1px solid var(--border-default);
   box-shadow: var(--glass-modal-shadow);
   overflow: hidden;
 }

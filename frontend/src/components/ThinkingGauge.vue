@@ -323,27 +323,18 @@ onBeforeUnmount(() => {
 .tg-track {
   position: relative;
   width: 100%;
-  height: 28px;
-  border-radius: 999px;
-  background: rgba(128, 128, 128, 0.22);
-  box-shadow: inset 0 0 0 1px var(--line-2);
+  height: 24px;
+  border-radius: var(--r-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border-default);
   cursor: pointer;
   touch-action: none;
   outline: none;
 }
 
-:global(:root[data-theme-mode="light"]) .tg-track {
-  background: #e5e7eb;
-  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.10);
-}
-
-:global(:root[data-theme-mode="dark"]) .tg-track {
-  background: rgba(148, 163, 184, 0.18);
-  box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.22);
-}
-
 .tg-track:focus-visible {
-  box-shadow: 0 0 0 2px var(--accent-line);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .tg-fill {
@@ -351,10 +342,10 @@ onBeforeUnmount(() => {
   left: 0;
   top: 0;
   bottom: 0;
-  border-radius: 999px;
+  border-radius: var(--r-1);
   overflow: hidden;
-  background: linear-gradient(90deg, #16803c, #198744);
-  transition: width 0.16s var(--ease), background 0.28s var(--ease);
+  background: var(--accent-primary);
+  transition: width 0.16s var(--ease), background-color 0.16s var(--ease);
   pointer-events: none;
 }
 
@@ -364,83 +355,39 @@ onBeforeUnmount(() => {
 }
 
 .tg-track.off .tg-fill {
-  background: rgba(148, 163, 184, 0.45);
+  background: var(--track);
 }
 
 .tg-track.auto .tg-fill {
-  background: linear-gradient(90deg, #1b7f49, #229954);
-  opacity: 0.78;
+  background: var(--accent-primary);
+  opacity: 0.72;
 }
 
-/* 最高档：绿 → 青 → 亮蓝流动渐变 + 轻微流光背景 */
 .tg-track.max .tg-fill {
-  background: linear-gradient(
-    90deg,
-    #0e7a34 0%,
-    #088f5b 26%,
-    #0694a2 54%,
-    #0284c7 78%,
-    #0074ff 100%
-  );
-  box-shadow: 0 0 14px rgba(0, 128, 255, 0.28);
+  background: var(--accent-primary-hover);
 }
 
 .tg-particles {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  border-radius: 999px;
-  pointer-events: none;
-}
-
-.tg-particle {
-  position: absolute;
-  right: 0;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.95) 0%, rgba(190, 240, 255, 0.55) 58%, rgba(255, 255, 255, 0) 100%);
-  box-shadow: 0 0 6px rgba(186, 230, 253, 0.65);
-  will-change: transform, opacity;
-  animation-name: tg-flow;
-  animation-timing-function: linear;
-  animation-iteration-count: infinite;
-}
-
-@keyframes tg-flow {
-  0% {
-    transform: translate3d(12px, 0, 0) scale(0.75);
-    opacity: 0;
-  }
-  15% {
-    opacity: var(--p-op, 0.55);
-  }
-  50% {
-    transform: translate3d(-140px, var(--p-dy, -2px), 0) scale(1.08);
-    opacity: calc(var(--p-op, 0.55) * 1.15);
-  }
-  85% {
-    opacity: var(--p-op, 0.55);
-  }
-  100% {
-    transform: translate3d(-310px, 0, 0) scale(0.8);
-    opacity: 0;
-  }
+  display: none;
 }
 
 .tg-dot {
   position: absolute;
   top: 50%;
-  width: 5px;
-  height: 5px;
-  margin-left: -2.5px;
-  margin-top: -2.5px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  margin-top: -2px;
   border-radius: 50%;
-  background: rgba(100, 116, 139, 0.55);
+  background: var(--ink-muted);
+  opacity: 0.5;
   pointer-events: none;
   z-index: 1;
 }
 
 .tg-dot.filled {
-  background: rgba(255, 255, 255, 0.46);
+  background: var(--accent-on-primary);
+  opacity: 0.55;
 }
 
 .tg-dot.active {
@@ -450,15 +397,15 @@ onBeforeUnmount(() => {
 .tg-thumb {
   position: absolute;
   top: 50%;
-  width: 26px;
-  height: 26px;
-  margin-left: -13px;
-  margin-top: -13px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  width: 20px;
+  height: 20px;
+  margin-left: -10px;
+  margin-top: -10px;
+  border-radius: var(--r-1);
+  background: var(--bg-surface);
+  border: 1.5px solid var(--accent-primary);
   z-index: 2;
-  transition: left 0.16s var(--ease), transform 0.14s var(--ease);
+  transition: left 0.14s var(--ease), transform 0.14s var(--ease);
   pointer-events: none;
 }
 
@@ -468,10 +415,5 @@ onBeforeUnmount(() => {
 
 .tg-track.dragging .tg-thumb {
   transform: scale(1.08);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.34), 0 0 0 2px rgba(22, 163, 74, 0.35);
-}
-
-.tg-track.max.dragging .tg-thumb {
-  box-shadow: 0 2px 10px rgba(0, 116, 255, 0.42), 0 0 0 2px rgba(56, 189, 248, 0.5);
 }
 </style>

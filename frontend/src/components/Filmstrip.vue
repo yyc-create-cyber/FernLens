@@ -68,49 +68,40 @@ function fmtDur(sec: number): string {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-top: 1px solid var(--line);
+  padding: 8px 16px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
 }
 .rail {
   display: flex;
-  gap: 9px;
+  gap: 8px;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 3px 0;
+  padding: 2px 0;
   min-width: 0;
 }
 .cell {
   position: relative;
   flex: none;
   width: 88px;
-  height: 62px;
+  height: 60px;
   border-radius: var(--r-1);
   overflow: hidden;
   background: var(--well);
-  box-shadow: inset 0 0 0 1px var(--line);
+  border: 1px solid var(--border-subtle);
   cursor: pointer;
-  transition: box-shadow 0.16s var(--ease), transform 0.16s var(--ease);
+  transition: border-color 0.14s var(--ease);
 }
 .cell.video-cell {
   width: 104px;
 }
 .cell:hover {
-  transform: translateY(-2px);
-  box-shadow: inset 0 0 0 1px var(--line-2), 0 6px 14px rgba(0, 0, 0, 0.25);
+  border-color: var(--border-strong);
 }
 .cell.current {
-  box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 2px var(--accent-soft),
-              0 6px 14px rgba(0, 0, 0, 0.25);
-}
-.cell.current::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  box-shadow: inset 0 0 18px var(--accent-soft);
+  border-color: var(--accent-primary);
+  outline: 1.5px solid var(--accent-primary);
+  outline-offset: -1px;
 }
 .cell img {
   width: 100%;

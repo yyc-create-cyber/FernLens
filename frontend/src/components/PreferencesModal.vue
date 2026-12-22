@@ -2,10 +2,9 @@
 import { NModal, NButton } from 'naive-ui'
 import { useEditor, closePrefs } from '@/stores/editor'
 import {
-  THEME_LIST, themeFamily, effectiveMode, supportsModeSwitch,
-  setThemeFamily, setThemeMode, type ThemeMeta,
+  THEME_LIST, themeId, setTheme, type ThemeMeta,
 } from '@/lib/theme'
-import { lang, setLang, t, tx, type Lang } from '@/lib/i18n'
+import { lang, setLang, t, type Lang } from '@/lib/i18n'
 import Icon from '@/components/Icon'
 
 const store = useEditor()
@@ -15,9 +14,8 @@ const LANGS: { id: Lang; labelKey: 'prefs.lang.zh' | 'prefs.lang.en'; badge: str
   { id: 'en', labelKey: 'prefs.lang.en', badge: 'EN' },
 ]
 
-function previewOf(item: ThemeMeta) {
-  const mode = item.supportsModes ? effectiveMode.value : (item.fixedMode ?? 'dark')
-  return item.preview[mode]
+function themeName(item: ThemeMeta): string {
+  return lang.value === 'en' ? item.nameEn : item.nameZh
 }
 </script>
 
@@ -26,7 +24,7 @@ function previewOf(item: ThemeMeta) {
     <div class="prefs-modal glass-modal-surface" role="dialog" aria-modal="true">
       <header class="prefs-head">
         <h3>{{ t('prefs.title') }}</h3>
-        <button type="button" class="mini square" :title="t('prefs.close')" @click="closePrefs">
+        <button type="button" class="mini square" :aria-label="t('prefs.close')" :title="t('prefs.close')" @click="closePrefs">
           <Icon name="close" :size="12" />
         </button>
       </header>
@@ -37,41 +35,34 @@ function previewOf(item: ThemeMeta) {
         <div class="theme-grid">
           <button
             v-for="item in THEME_LIST"
-            :key="item.family"
+            :key="item.id"
             type="button"
             class="theme-card"
-            :class="{ active: themeFamily === item.family }"
-            @click="setThemeFamily(item.family)"
+            :class="{ active: themeId === item.id }"
+            @click="setTheme(item.id)"
           >
             <div
               class="theme-preview"
-              :style="{ background: previewOf(item).canvas, color: previewOf(item).textColor }"
+              :style="{ background: item.preview.canvas, color: item.preview.textColor }"
             >
-              <div
-                class="pv-top"
-                :style="{ background: previewOf(item).bar, backdropFilter: previewOf(item).blur ? 'blur(8px)' : 'none' }"
-              >
-                <span class="pv-dot" :style="{ background: previewOf(item).accent }" />
-                <span class="pv-pill" :style="{ background: previewOf(item).textColor }" />
+              <div class="pv-top" :style="{ background: item.preview.bar }">
+                <span class="pv-dot" :style="{ background: item.preview.accent }" />
+                <span class="pv-tab" :style="{ background: item.preview.tabActive }" />
               </div>
               <div class="pv-body">
                 <div class="pv-canvas" />
-                <div
-                  class="pv-side"
-                  :style="{ background: previewOf(item).bar, backdropFilter: previewOf(item).blur ? 'blur(8px)' : 'none' }"
-                >
-                  <span class="pv-line" :style="{ background: previewOf(item).accent }" />
-                  <span class="pv-line short" :style="{ background: previewOf(item).textColor }" />
+                <div class="pv-side" :style="{ background: item.preview.surface }">
+                  <span class="pv-line" :style="{ background: item.preview.accent }" />
+                  <span class="pv-line short" :style="{ background: item.preview.textColor }" />
                 </div>
               </div>
             </div>
             <div class="theme-meta">
               <div class="theme-name">
-                <Icon v-if="themeFamily === item.family" name="ai" :size="12" />
-                <span>{{ item.name }}</span>
-                <span v-if="item.supportsModes" class="mode-tag">D/L</span>
+                <span>{{ themeName(item) }}</span>
+                <Icon v-if="themeId === item.id" name="check" :size="13" class="theme-check" />
               </div>
-              <div class="theme-desc">{{ t(`prefs.theme.${item.family}.desc` as any) }}</div>
+              <div class="theme-desc">{{ t(`prefs.theme.${item.id}.desc` as any) }}</div>
             </div>
           </button>
         </div>
@@ -94,37 +85,7 @@ function previewOf(item: ThemeMeta) {
         </div>
       </div>
 
-      <!-- 主题弹窗底部：深浅色调节入口（若当前主题不支持深浅色则显示为灰色禁用） -->
       <div class="prefs-footer">
-        <div
-          class="mode-switch-box"
-          :class="{ disabled: !supportsModeSwitch }"
-          :title="supportsModeSwitch ? t('prefs.modeLabel') : t('prefs.modeUnsupported')"
-        >
-          <span class="mode-label">{{ t('prefs.modeLabel') }}</span>
-          <div class="mode-seg">
-            <button
-              type="button"
-              class="mode-btn"
-              :class="{ on: supportsModeSwitch && effectiveMode === 'dark' }"
-              :disabled="!supportsModeSwitch"
-              @click="setThemeMode('dark')"
-            >
-              <Icon name="moon" :size="12" />
-              <span>{{ tx('深色', 'Dark') }}</span>
-            </button>
-            <button
-              type="button"
-              class="mode-btn"
-              :class="{ on: supportsModeSwitch && effectiveMode === 'light' }"
-              :disabled="!supportsModeSwitch"
-              @click="setThemeMode('light')"
-            >
-              <Icon name="sun" :size="12" />
-              <span>{{ tx('浅色', 'Light') }}</span>
-            </button>
-          </div>
-        </div>
         <NButton type="primary" size="small" @click="closePrefs">{{ t('prefs.close') }}</NButton>
       </div>
     </div>
@@ -133,7 +94,7 @@ function previewOf(item: ThemeMeta) {
 
 <style scoped>
 .prefs-modal {
-  width: min(620px, 94vw);
+  width: min(640px, 94vw);
   max-height: 88vh;
   overflow-y: auto;
   border-radius: var(--r-3);
@@ -144,18 +105,18 @@ function previewOf(item: ThemeMeta) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 .prefs-head h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--ink-primary);
 }
 .prefs-sub {
-  margin: 0 0 14px;
-  font-size: 11.5px;
-  color: var(--text-3);
+  margin: 0 0 16px;
+  font-size: 12px;
+  color: var(--ink-secondary);
 }
 .prefs-section {
   display: flex;
@@ -166,55 +127,53 @@ function previewOf(item: ThemeMeta) {
 .theme-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 9px;
+  gap: 10px;
 }
 .theme-card {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 8px;
-  border-radius: 10px;
-  border: 1.5px solid var(--line-2);
-  background: var(--surface-1);
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-subtle);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.16s var(--ease), transform 0.16s var(--ease), background 0.16s var(--ease);
+  transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
 }
 .theme-card:hover {
   border-color: var(--accent-line);
-  background: var(--surface-2);
+  background: var(--bg-hover);
 }
 .theme-card.active {
-  border-color: var(--accent);
+  border-color: var(--accent-primary);
   background: var(--accent-soft);
-  box-shadow: 0 0 0 1px var(--accent-line);
 }
 .theme-preview {
-  height: 58px;
-  border-radius: 7px;
+  height: 62px;
+  border-radius: var(--r-1);
   overflow: hidden;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--border-default);
   display: flex;
   flex-direction: column;
 }
 .pv-top {
-  height: 13px;
+  height: 15px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 0 6px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+  border-bottom: 1px solid rgba(128, 128, 128, 0.18);
 }
 .pv-dot {
   width: 5px;
   height: 5px;
   border-radius: 50%;
 }
-.pv-pill {
-  width: 24px;
-  height: 3px;
-  border-radius: 99px;
-  opacity: 0.45;
+.pv-tab {
+  width: 34px;
+  height: 9px;
+  border-radius: 2px;
 }
 .pv-body {
   flex: 1;
@@ -224,17 +183,17 @@ function previewOf(item: ThemeMeta) {
   flex: 1;
 }
 .pv-side {
-  width: 32px;
-  padding: 6px 5px;
+  width: 40px;
+  padding: 7px 6px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  border-left: 1px solid rgba(128, 128, 128, 0.22);
+  gap: 5px;
+  border-left: 1px solid rgba(128, 128, 128, 0.18);
 }
 .pv-line {
   height: 3px;
-  border-radius: 99px;
-  opacity: 0.8;
+  border-radius: 2px;
+  opacity: 0.85;
 }
 .pv-line.short {
   width: 65%;
@@ -248,26 +207,19 @@ function previewOf(item: ThemeMeta) {
 .theme-name {
   display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 12px;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--ink-primary);
 }
-.mode-tag {
-  margin-left: auto;
-  padding: 0 5px;
-  height: 15px;
-  line-height: 15px;
-  border-radius: 4px;
-  background: var(--surface-2);
-  color: var(--text-3);
-  font-size: 9px;
-  font-weight: 600;
+.theme-check {
+  color: var(--accent-primary);
 }
 .theme-desc {
-  font-size: 10px;
-  line-height: 1.35;
-  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
 }
 .lang-row {
   display: grid;
@@ -278,96 +230,42 @@ function previewOf(item: ThemeMeta) {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 12px;
-  border-radius: 9px;
-  border: 1.5px solid var(--line-2);
-  background: var(--surface-1);
-  color: var(--text-2);
+  padding: 8px 12px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.16s var(--ease);
+  transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease), color 0.14s var(--ease);
 }
 .lang-btn:hover {
   border-color: var(--accent-line);
-  color: var(--text);
+  color: var(--ink-primary);
 }
 .lang-btn.active {
-  border-color: var(--accent);
+  border-color: var(--accent-primary);
   background: var(--accent-soft);
-  color: var(--text);
+  color: var(--ink-primary);
 }
 .lang-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 22px;
-  border-radius: 5px;
-  background: var(--surface-3);
-  color: var(--text);
+  width: 24px;
+  height: 20px;
+  border-radius: var(--r-1);
+  background: var(--bg-active);
+  color: var(--ink-primary);
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
 }
 .prefs-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: flex-end;
   padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-.mode-switch-box {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-}
-.mode-switch-box.disabled {
-  opacity: 0.42;
-  filter: grayscale(1);
-}
-.mode-label {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-2);
-}
-.mode-switch-box.disabled .mode-label {
-  color: var(--text-3);
-}
-.mode-seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--surface-1);
-  box-shadow: inset 0 0 0 1px var(--line-2);
-}
-.mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-3);
-  font-size: 11px;
-  cursor: pointer;
-  transition: background 0.14s var(--ease), color 0.14s var(--ease);
-}
-.mode-btn:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--surface-2);
-}
-.mode-btn.on {
-  background: var(--accent);
-  color: #ffffff;
-  font-weight: 600;
-}
-.mode-btn:disabled {
-  cursor: not-allowed;
-  color: var(--text-3);
+  border-top: 1px solid var(--border-subtle);
 }
 </style>

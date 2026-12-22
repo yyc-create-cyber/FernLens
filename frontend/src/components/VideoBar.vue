@@ -337,10 +337,8 @@ watch(() => store.videoLibrary.length, (n) => {
   flex-direction: column;
   gap: 6px;
   padding: 8px 14px;
-  background: var(--glass-sub);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-top: 1px solid var(--line);
+  background: var(--bg-surface-subtle);
+  border-top: 1px solid var(--border-subtle);
 }
 .vb-row {
   display: flex;

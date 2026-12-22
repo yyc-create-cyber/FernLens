@@ -428,10 +428,9 @@ function toggleActiveInvert(v: boolean): void {
 .mask-panel { display: flex; flex-direction: column; gap: 12px; }
 .block { display: flex; flex-direction: column; gap: 6px; }
 .block-title {
-  font-size: 10px;
-  letter-spacing: 1.1px;
-  color: var(--text-3);
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
 }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .chip {

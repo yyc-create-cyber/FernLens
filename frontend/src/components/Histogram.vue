@@ -3,7 +3,7 @@
  *  暗底、极细网格、底部渐隐——安静地待在面板顶部，不抢视线。 */
 import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import type { HistData } from '@/api/client'
-import { effectiveMode, getCanvasPalette, themeId } from '@/lib/theme'
+import { getCanvasPalette, isDarkTheme, themeId } from '@/lib/theme'
 
 const props = defineProps<{ hist: HistData | null }>()
 const canvas = ref<HTMLCanvasElement | null>(null)
@@ -53,7 +53,7 @@ function redraw(): void {
 
   const hist = props.hist
   if (!hist) return
-  const isDark = effectiveMode.value === 'dark'
+  const isDark = isDarkTheme.value
   ctx.globalCompositeOperation = isDark ? 'screen' : 'source-over'
   ctx.fillStyle = isDark ? 'rgba(140,146,158,0.42)' : 'rgba(15,23,42,0.22)'
   drawPath(ctx, hist.master, w, h)
@@ -85,14 +85,7 @@ watch(() => [props.hist, themeId.value], redraw, { deep: false })
   width: 100%;
   height: 86px;
   border-radius: var(--r-2);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.025), rgba(255, 255, 255, 0) 60%),
-    var(--well);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-:global(:root[data-theme="lightroom"]) .hist,
-:global(:root[data-theme="solarized-dark"]) .hist,
-:global(:root[data-theme="solarized-light"]) .hist {
   background: var(--well);
+  border: 1px solid var(--border-subtle);
 }
 </style>

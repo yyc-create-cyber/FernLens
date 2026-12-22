@@ -126,7 +126,11 @@ const maskName = computed(() => {
 })
 
 // ---- 打开照片 / 导入视频 / 保存 / 另存为 ----
-const lastSavedPaths = new Map<number, string>()
+const lastSavedPaths = new Map<string, string>()
+
+function savedPathKey(id: number | null): string | null {
+  return id === null ? null : `${store.activeTabId}:${id}`
+}
 
 function onOpenClick(): void {
   if (store.mediaType === 'video') {
@@ -200,13 +204,13 @@ async function onSaveDirect(): Promise<void> {
   if (!store.loaded) return
   try {
     if (native) {
-      const id = store.currentImageId
-      const existing = id !== null ? lastSavedPaths.get(id) : undefined
+      const key = savedPathKey(store.currentImageId)
+      const existing = key !== null ? lastSavedPaths.get(key) : undefined
       const path = existing
         ? await saveDesktopToPath(store.adjustments, existing)
         : await saveDesktop(store.adjustments, 'fernlens.png')
       if (path) {
-        if (id !== null) lastSavedPaths.set(id, path)
+        if (key !== null) lastSavedPaths.set(key, path)
         store.status = `${tx('已保存：', 'Saved: ')}${path}`
       }
     } else {
@@ -223,7 +227,8 @@ async function onSavePick(key: string): Promise<void> {
     if (native) {
       const path = await saveDesktop(store.adjustments, `fernlens.${key}`)
       if (path) {
-        if (store.currentImageId !== null) lastSavedPaths.set(store.currentImageId, path)
+        const sk = savedPathKey(store.currentImageId)
+        if (sk !== null) lastSavedPaths.set(sk, path)
         store.status = `${tx('已保存：', 'Saved: ')}${path}`
       }
     } else {
@@ -292,7 +297,8 @@ async function onDrop(e: DragEvent): Promise<void> {
 function onKey(e: KeyboardEvent): void {
   if (e.target instanceof HTMLElement
       && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA'
-          || e.target.isContentEditable)) return
+          || e.target.tagName === 'SELECT' || e.target.isContentEditable)) return
+  if (store.aiSettingsOpen || store.aiChatOpen || store.aiStudioOpen || store.prefsOpen) return
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
     e.preventDefault(); onOpenClick(); return
   }

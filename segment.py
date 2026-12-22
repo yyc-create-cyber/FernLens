@@ -99,22 +99,25 @@ def _download_file(url: str, part: str, size: int) -> None:
     got = os.path.getsize(part) if os.path.isfile(part) else 0
     if got:
         req.add_header("Range", f"bytes={got}-")   # 断点续传
-    with urllib.request.urlopen(req, timeout=60) as resp, \
-            open(part, "ab" if got else "wb") as f:
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        status = getattr(resp, "status", 200)
+        resuming = bool(got and status == 206)
+        if not resuming:
+            got = 0
         total = got + int(resp.headers.get("Content-Length") or 0)
         with _download_lock:
             _download_state.update(received=got, total=total or size)
-        while True:
-            chunk = resp.read(1 << 18)
-            if not chunk:
-                break
-            f.write(chunk)
-            with _download_lock:
-                _download_state["received"] += len(chunk)
+        with open(part, "ab" if resuming else "wb") as f:
+            while True:
+                chunk = resp.read(1 << 18)
+                if not chunk:
+                    break
+                f.write(chunk)
+                with _download_lock:
+                    _download_state["received"] += len(chunk)
 
 
 def _download_all() -> None:
-    global _download_state
     os.makedirs(MODELS_DIR, exist_ok=True)
     try:
         for key, (name, size, path) in MODELS.items():
@@ -134,6 +137,10 @@ def _download_all() -> None:
                         pass
                 _download_file(_HF_FALLBACK + path, part, size)
             if abs(os.path.getsize(part) - size) / max(size, 1) > 0.02:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
                 raise RuntimeError(f"{name} 大小校验失败（期望 {size} 字节）")
             os.replace(part, dst)
         with _download_lock:
@@ -321,16 +328,35 @@ class _Sam2:
     """
 
     def __init__(self):
-        self._embed_cache: tuple = ()        # (id(rgb), embed 三件套, scale, 尺寸)
+        self._embed_cache: tuple = ()        # (digest, embed 三件套, scale, 尺寸)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _image_key(rgb8: np.ndarray) -> tuple:
+        import hashlib
+        h, w = rgb8.shape[:2]
+        hasher = hashlib.blake2b(digest_size=16)
+        if rgb8.nbytes <= 4_000_000:
+            hasher.update(np.ascontiguousarray(rgb8).tobytes())
+        else:
+            step_y = max(1, h // 64)
+            step_x = max(1, w // 64)
+            hasher.update(np.ascontiguousarray(rgb8[::step_y, ::step_x]).tobytes())
+            hasher.update(np.ascontiguousarray(rgb8[:1, :]).tobytes())
+            hasher.update(np.ascontiguousarray(rgb8[-1:, :]).tobytes())
+        return (hasher.digest(), rgb8.shape, str(rgb8.dtype))
 
     def encode(self, rgb8: np.ndarray):
-        cached = self._embed_cache
-        if cached and cached[0] == id(rgb8) and cached[4] == rgb8.shape[:2]:
-            return cached[1], (cached[2], cached[3])
+        key = self._image_key(rgb8)
+        with self._lock:
+            cached = self._embed_cache
+            if cached and cached[0] == key:
+                return cached[1], (cached[2], cached[3])
         x, scale, (rw, rh) = _sam_preprocess(rgb8)
         enc = _session("sam_encoder").run(None, {"image": x})
         embeds = (enc[2], enc[0], enc[1])    # image_embed, hr0, hr1（模型声明序）
-        self._embed_cache = (id(rgb8), embeds, scale, (rw, rh), rgb8.shape[:2])
+        with self._lock:
+            self._embed_cache = (key, embeds, scale, (rw, rh))
         return embeds, (scale, (rw, rh))
 
     def predict(self, rgb8: np.ndarray, points: list, boxes: list) -> np.ndarray:

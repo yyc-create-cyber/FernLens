@@ -114,8 +114,18 @@ function onPointerMove(e: PointerEvent): void {
 function onPointerUp(e: PointerEvent): void {
   if (dragging) {
     dragging = false
-    canvas.value?.releasePointerCapture(e.pointerId)
+    if (canvas.value?.hasPointerCapture(e.pointerId)) {
+      canvas.value.releasePointerCapture(e.pointerId)
+    }
     emit('released')
+  }
+}
+function onPointerCancel(e: PointerEvent): void {
+  if (dragging) {
+    dragging = false
+    if (canvas.value?.hasPointerCapture(e.pointerId)) {
+      canvas.value.releasePointerCapture(e.pointerId)
+    }
   }
 }
 
@@ -132,6 +142,7 @@ watch(() => [props.hue, props.saturation, themeId.value], () => draw())
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
+    @pointercancel="onPointerCancel"
   />
 </template>
 

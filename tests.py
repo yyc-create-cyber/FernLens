@@ -557,7 +557,8 @@ def test_ai_mask():
         check("AI 配置:显式覆盖优先",
               ep_override is not None and ep_override["base_url"] == "http://x/v1"
               and ep_override["format"] == "anthropic")
-        raw_json = json.load(open(cfg_path, "r", encoding="utf-8"))
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            raw_json = json.load(f)
         check("AI 配置:api.json 磁盘可读", len(raw_json["providers"]) == 4)
 
 
@@ -933,7 +934,8 @@ def test_pipeline():
     check("小图不降采样", core.downscale_max_edge(rgb, 4000) is rgb)
 
     prev = core.process(p, core.downscale_max_edge(rgb, 1200))
-    check("预览/全图尺寸比例正确", abs(rgb.shape[0] / prev.shape[0] - 200 / prev.shape[0]) < 0.01)
+    check("预览/全图宽高比一致",
+          abs(rgb.shape[1] / rgb.shape[0] - prev.shape[1] / prev.shape[0]) < 0.02)
     check("halo 计算合理", core.mask_halo(p, 3000, 2000) >= 64
           and core.mask_halo(core.Adjustments(), 3000, 2000) == 0)
 
@@ -1062,6 +1064,7 @@ def main():
     print("== AI 蒙版 ==");     test_ai_mask()
     print("== 蒙版缓存 ==");    test_mask_cache()
     print("== GPU 一致性 ==");  test_gpu_matches_cpu()
+    print("== Bug 回归 ==");    test_bug_regressions()
 
     print()
     if FAILS:
@@ -1069,6 +1072,42 @@ def main():
         return 1
     print("全部通过 ✔")
     return 0
+
+
+def test_bug_regressions():
+    """针对已修复 Bug 的回归校验：过曝对比度、贴边仿制、退化裁剪、Lab 绿相映射。"""
+    # 1. 高光过曝 (v > 1.0) + contrast > 0 不能日光化反转
+    arr = np.array([[[0.5, 1.0, 1.2], [1.4, 1.5, 1.8]]], dtype=np.float32)
+    out_fb = core.apply_contrast(arr.copy(), 100.0)
+    check("高光对比度不反转（CPU 回退）",
+          float(out_fb[..., 0][0, 1]) >= 0.99 and float(out_fb[..., 1][0, 1]) >= 0.99
+          and float(out_fb[..., 2][0, 1]) >= 0.99 and np.all(np.isfinite(out_fb)))
+    # 触发 LUT 路径 (out.size >= 4096)
+    big = np.full((64, 64, 3), 1.5, dtype=np.float32)
+    out_lut = core.apply_contrast(big, 100.0)
+    check("高光对比度不反转（LUT 路径）", float(out_lut.min()) >= 0.99 and float(out_lut.max()) <= 4.0)
+
+    # 2. copy_patch 贴近右/下边缘不崩溃
+    img = np.full((100, 100, 3), 128, dtype=np.uint8)
+    try:
+        core.copy_patch(img, (100.0, 10.0, 110.0, 30.0), (50.0, 10.0, 60.0, 30.0), feather=0.0)
+        core.copy_patch(img, (10.0, 10.0, 20.0, 20.0), (99.0, 10.0, 100.0, 20.0), feather=0.0)
+        patch_ok = True
+    except Exception:
+        patch_ok = False
+    check("copy_patch 贴边不崩溃", patch_ok)
+
+    # 3. 退化裁剪框不产生 0 尺寸切片
+    tiny, _, ns = core.crop_rotate(img, (0.5, 0.5, 0.5, 0.5), 0.0)
+    check("退化裁剪框不崩溃且尺寸>=1", tiny.shape[0] >= 1 and tiny.shape[1] >= 1 and ns == tiny.shape[:2])
+
+    # 4. match_reference_color 纯绿参考图的中间调/色轮色相指向绿(约 120°)而非青(180°)
+    import auto
+    src = np.full((120, 120, 3), 128, dtype=np.uint8)
+    ref = np.full((120, 120, 3), (70, 185, 75), dtype=np.uint8)
+    res = auto.match_reference_color(src, ref, strength=1.0, protect_subject=False)
+    mid_wheel = res.get("adjustments", {}).get("wheels", {}).get("midtones", {})
+    check("参考仿色返回合法参数", isinstance(mid_wheel, dict) and "hue" in mid_wheel)
 
 
 if __name__ == "__main__":

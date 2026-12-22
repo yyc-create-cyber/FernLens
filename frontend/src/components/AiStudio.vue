@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NSwitch } from 'naive-ui'
 import {
   useEditor, closeAiStudio, runDepthRelight, runColorMatch, jumpToHistory,
@@ -114,6 +114,13 @@ watch(() => store.currentImageId, () => {
   matchRes.value = null
   matchPrevHistoryIdx.value = null
   if (matchLibId.value === store.currentImageId) matchLibId.value = null
+})
+
+onBeforeUnmount(() => {
+  if (matchFileUrl.value) {
+    URL.revokeObjectURL(matchFileUrl.value)
+    matchFileUrl.value = ''
+  }
 })
 
 function onPickRefFile(ev: Event): void {
@@ -324,8 +331,7 @@ function undoMatch(): void {
           :min="10"
           :max="150"
           :step="5"
-          :def="85"
-          unit="%"
+          suffix="%"
           @update:value="(v: number) => (depthStrength = v)"
         />
         <MiniSlider
@@ -334,9 +340,7 @@ function undoMatch(): void {
           :min="-40"
           :max="40"
           :step="2"
-          :def="0"
-          bipolar
-          unit="%"
+          suffix="%"
           @update:value="(v: number) => (depthBias = v)"
         />
 
@@ -404,8 +408,7 @@ function undoMatch(): void {
           :min="10"
           :max="100"
           :step="5"
-          :def="75"
-          unit="%"
+          suffix="%"
           @update:value="(v: number) => (matchStrength = v)"
         />
 

@@ -49,13 +49,14 @@ inline float3 basic_step(float3 v,
 
     if (contrast_a != 0.0f) {
         float a = contrast_a;
-        float3 s = v * v * 3.0f - v * v * v * 2.0f;   // smoothstep(v)
+        float3 vc = clamp(v, 0.0f, 1.0f);
+        float3 s = vc * vc * 3.0f - vc * vc * vc * 2.0f;   // smoothstep(clamp(v,0,1))
         if (a > 0.0f) {
             float3 s2 = s * s * 3.0f - s * s * s * 2.0f;
             v = v * (1.0f - a) + s2 * a;
         } else {
             float c = 2.0f * a;
-            float3 t = v * (1.0f - v) * (v - 0.5f);
+            float3 t = vc * (1.0f - vc) * (vc - 0.5f);
             v = v + c * t;
         }
     }
@@ -234,7 +235,7 @@ inline float hash_u01(uint n) {
 
 // 确定性黑白颗粒（Irwin-Hall 近似高斯，零均值，与 CPU 完全同公式）
 inline float grain_sample(int x, int y) {
-    uint seed = (uint)(y * 374761393 + x * 668265263);
+    uint seed = (uint)y * 374761393u + (uint)x * 668265263u;
     float u1 = hash_u01(seed ^ 0x9e3779b9u);
     float u2 = hash_u01(seed ^ 0x85ebca6bu);
     float u3 = hash_u01(seed ^ 0xc2b2ae35u);
@@ -291,7 +292,8 @@ __kernel void denoise_luma_kernel(
 // 亮度细节回注：保留强结构边缘，同时压制平坦区黑白噪点
 __kernel void denoise_luma_blend(
     __global const float *orig_ycc,
-    __global float *den_ycc,
+    __global const float *den_ycc,
+    __global float *dst_ycc,
     const int w,
     const int h,
     const float base_gain,
@@ -304,7 +306,7 @@ __kernel void denoise_luma_blend(
     int idx = y * w + x;
     float3 orig = vload3(idx, orig_ycc);
     float3 den  = vload3(idx, den_ycc);
-    // 3x3 均值检测同号高频（结构 vs 零均值噪声）
+    // 5x5 均值检测同号高频（结构 vs 零均值噪声）
     float dsum = 0.0f;
     for (int dy = -2; dy <= 2; ++dy) {
         int ny = clamp(y + dy, 0, h - 1);
@@ -318,7 +320,7 @@ __kernel void denoise_luma_blend(
     float t = sstep(thresh, thresh * 3.5f, struct_mag);
     float k = base_gain + (max_gain - base_gain) * t;
     float y_out = den.x + (orig.x - den.x) * k;
-    vstore3((float3)(y_out, den.y, den.z), idx, den_ycc);
+    vstore3((float3)(y_out, den.y, den.z), idx, dst_ycc);
 }
 
 // 降噪-杂色：仅对 Cr/Cb 色度通道做联合双边滤波，保留 Y 通道细节完全不变
@@ -720,10 +722,10 @@ def _run_noise(
         base_gain = np.float32(1.0 - 0.88 * a)
         max_gain = np.float32(max(0.32, float(base_gain)))
         thresh = np.float32(0.008 + 0.012 * a)
-        st["k_denoise_luma_blend"](q, g2d, l2d, b_ycc0, b_pong,
+        st["k_denoise_luma_blend"](q, g2d, l2d, b_ycc0, b_pong, b_ping,
                                    np.int32(w), np.int32(h), base_gain, max_gain, thresh)
-        cur = b_pong
-        alt = b_ping
+        cur = b_ping
+        alt = b_pong
 
     # 2. 降噪-杂色（仅滤 Cr/Cb 色度通道，保留 Y 通道清晰度）
     if denoise_color > 0.0:

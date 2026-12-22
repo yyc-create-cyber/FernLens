@@ -278,7 +278,7 @@ function onMouseMove(e: MouseEvent): void {
   const i = dragIndex
   const y = Math.min(1, Math.max(0, iy))
   if (i === 0 || i === pts.length - 1) {
-    pts[i] = [i, y]                        // 端点钉在 x=0/1（与 sanitize_points 一致）
+    pts[i] = [i === 0 ? 0 : 1, y]           // 端点钉在 x=0/1（与 sanitize_points 一致）
   } else {
     const x = Math.min(pts[i + 1][0] - GAP, Math.max(pts[i - 1][0] + GAP, ix))
     pts[i] = [x, y]

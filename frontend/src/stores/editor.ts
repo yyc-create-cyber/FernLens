@@ -287,6 +287,13 @@ interface TabSnapshot {
   activeTab: EditorTab
   activeFilter: string
   status: string
+  dofActive: boolean
+  dofFocus: number
+  dofAperture: number
+  dofRange: number
+  dofBokeh: number
+  dofFocusPt: [number, number] | null
+  dofPreviewPng: string
   imageParams: Map<number, Adjustments>
   originalBmps: Map<number, ImageBitmap>
   originalBlobs: Map<number, Blob>
@@ -429,7 +436,11 @@ sock.onEvent = (ev: ServerEvent) => {
 sock.onState = (ok) => {
   state.connected = ok
   if (!ok) state.status = '与服务端断开，正在重连…'
-  else state.status = ''
+  else {
+    state.status = ''
+    sock.subscribe(state.activeTabId)
+    if (state.loaded) sendFull()
+  }
 }
 sock.connect()
 
@@ -489,6 +500,11 @@ export function requestDetail(): void {
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 let idleTimer: ReturnType<typeof setTimeout> | null = null
 
+function clearRenderTimers(): void {
+  if (previewTimer !== null) { clearTimeout(previewTimer); previewTimer = null }
+  if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null }
+}
+
 /** 参数变化（拖动中）：节流发 preview + 空闲 400ms 后发 full。 */
 export function notifyChanged(isMaskGeom = false): void {
   if (!state.loaded) return
@@ -512,7 +528,7 @@ export function notifyCommitted(isMaskGeom = false): void {
     state.maskAdjusting = true
     state.maskReveal = false
   }
-  if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null }
+  clearRenderTimers()
   sendFull()
 }
 
@@ -600,13 +616,13 @@ function syncHistoryView(): void {
   state.historyIndex = h ? h.index : -1
 }
 
-/** 打开图像时建立初始快照（第 1 步 = 当前参数）。 */
-export function beginHistory(label = '打开图像'): void {
+/** 打开图像或执行不可逆像素几何变换后建立初始快照（第 1 步 = 当前参数）。 */
+export function beginHistory(label = '打开图像', reset = false): void {
   if (state.currentImageId === null) return
   const h = histOf(state.currentImageId)
-  if (!h.steps.length) {
+  if (reset || !h.steps.length) {
     const snap = JSON.stringify(toRaw(state.adjustments))
-    h.steps.push({ label, at: Date.now(), snap })
+    h.steps = [{ label, at: Date.now(), snap }]
     h.bytes = snap.length
     h.index = 0
   } else {
@@ -812,7 +828,8 @@ function _applyLoaded(meta: { id: number; name?: string; width: number; height: 
   state.fullFrame = null
   state.geomW = 0
   state.geomH = 0
-  newestRid = -1
+  newestRid = ridCounter
+  clearRenderTimers()
   _resetEditState()
   state.originalBmp = null
   state.adjustments = imageParams.get(meta.id) ?? defaultAdjustments()
@@ -829,7 +846,9 @@ function _applyLoaded(meta: { id: number; name?: string; width: number; height: 
 
 export async function refreshLibrary(): Promise<void> {
   try {
+    const tabAtStart = state.activeTabId
     const r = await api.getLibrary()
+    if (state.activeTabId !== tabAtStart) return
     state.library = r.images
     if (state.mediaType === 'photo') _syncActiveTabBadge()
   } catch { /* 忽略 */ }
@@ -860,6 +879,7 @@ export async function initLibrary(): Promise<void> {
 
 function _stashCurrentTab(): void {
   stopVideoPlay()
+  clearRenderTimers()
   _stashParams()
   if (state.mediaType === 'video' && state.currentVideoId !== null) {
     videoParams.set(
@@ -887,6 +907,13 @@ function _stashCurrentTab(): void {
     activeTab: state.activeTab,
     activeFilter: state.activeFilter,
     status: state.status,
+    dofActive: state.dofActive,
+    dofFocus: state.dofFocus,
+    dofAperture: state.dofAperture,
+    dofRange: state.dofRange,
+    dofBokeh: state.dofBokeh,
+    dofFocusPt: state.dofFocusPt ? [state.dofFocusPt[0], state.dofFocusPt[1]] : null,
+    dofPreviewPng: state.dofPreviewPng,
     imageParams,
     originalBmps,
     originalBlobs,
@@ -904,7 +931,8 @@ function _clearCanvasBitmaps(): void {
   state.geomH = 0
   state.originalBmp = null
   state.histogram = null
-  newestRid = -1
+  newestRid = ridCounter
+  clearRenderTimers()
 }
 
 function _resetToEmptyWorkspace(): void {
@@ -927,6 +955,13 @@ function _resetToEmptyWorkspace(): void {
   state.videoBusy = false
   state.lutInfo = null
   state.activeFilter = ''
+  state.dofActive = false
+  state.dofFocus = 0.75
+  state.dofAperture = 40
+  state.dofRange = 20
+  state.dofBokeh = 25
+  state.dofFocusPt = null
+  state.dofPreviewPng = ''
   state.history = []
   state.historyIndex = -1
   state.status = ''
@@ -940,6 +975,7 @@ export async function createWorkspaceTab(): Promise<void> {
   state.tabs.push({ id, title: '', mediaType: 'none' })
   state.activeTabId = id
   api.setClientTabId(id)
+  sock.subscribe(id)
   imageParams = new Map()
   originalBmps = new Map()
   originalBlobs = new Map()
@@ -957,6 +993,7 @@ export async function switchWorkspaceTab(tabId: string): Promise<void> {
   _stashCurrentTab()
   state.activeTabId = tabId
   api.setClientTabId(tabId)
+  sock.subscribe(tabId)
   const snap = tabSnapshots.get(tabId)
   _clearCanvasBitmaps()
   _resetEditState()
@@ -985,6 +1022,13 @@ export async function switchWorkspaceTab(tabId: string): Promise<void> {
     state.activeTab = (snap.mediaType === 'video' && (snap.activeTab === 'mask' || snap.activeTab === 'crop' || snap.activeTab === 'stamp')) ? 'light' : snap.activeTab
     state.activeFilter = snap.activeFilter
     state.status = snap.status
+    state.dofActive = snap.dofActive
+    state.dofFocus = snap.dofFocus
+    state.dofAperture = snap.dofAperture
+    state.dofRange = snap.dofRange
+    state.dofBokeh = snap.dofBokeh
+    state.dofFocusPt = snap.dofFocusPt ? [snap.dofFocusPt[0], snap.dofFocusPt[1]] : null
+    state.dofPreviewPng = snap.dofPreviewPng
     syncHistoryView()
   } else {
     imageParams = new Map()
@@ -996,6 +1040,7 @@ export async function switchWorkspaceTab(tabId: string): Promise<void> {
   }
   try {
     const info = await api.selectTabApi(tabId)
+    if (state.activeTabId !== tabId) return
     state.lutInfo = info.lut
     if (state.mediaType === 'photo' && state.currentImageId !== null) {
       void _ensureOriginal(state.currentImageId)
@@ -1292,6 +1337,7 @@ export async function removeVideo(id: number): Promise<void> {
 
 let seekInFlight = false
 let queuedSeekTime: number | null = null
+let queuedSeekDraft = true
 
 export async function seekVideo(timeSec: number, draft = false): Promise<void> {
   if (state.mediaType !== 'video' || state.currentVideoId === null) return
@@ -1299,11 +1345,15 @@ export async function seekVideo(timeSec: number, draft = false): Promise<void> {
   state.videoTime = clamped
   if (seekInFlight) {
     queuedSeekTime = clamped
+    queuedSeekDraft = draft
     return
   }
   seekInFlight = true
   try {
+    const tabAtStart = state.activeTabId
+    const vidAtStart = state.currentVideoId
     const r = await api.seekVideoApi(clamped)
+    if (state.activeTabId !== tabAtStart || state.currentVideoId !== vidAtStart) return
     state.videoTime = r.time
     state.serial = r.serial
     if (draft) sendPreview()
@@ -1312,16 +1362,20 @@ export async function seekVideo(timeSec: number, draft = false): Promise<void> {
     seekInFlight = false
     if (queuedSeekTime !== null) {
       const nxt = queuedSeekTime
+      const nxtDraft = queuedSeekDraft
       queuedSeekTime = null
-      void seekVideo(nxt, draft)
+      void seekVideo(nxt, nxtDraft)
     }
   }
 }
 
 let playTimer: ReturnType<typeof setTimeout> | null = null
+let playGen = 0
 
 export function stopVideoPlay(): void {
+  playGen++
   state.videoPlaying = false
+  queuedSeekTime = null
   if (playTimer) {
     clearTimeout(playTimer)
     playTimer = null
@@ -1335,6 +1389,7 @@ export function toggleVideoPlay(): void {
     sendFull()
     return
   }
+  const gen = ++playGen
   state.videoPlaying = true
   const start = state.videoTrimStart
   const end = state.videoTrimEnd > start + 0.05 ? state.videoTrimEnd : state.videoDuration
@@ -1343,7 +1398,7 @@ export function toggleVideoPlay(): void {
   }
   const stepMs = 110
   const tick = async () => {
-    if (!state.videoPlaying || state.mediaType !== 'video') return
+    if (gen !== playGen || !state.videoPlaying || state.mediaType !== 'video') return
     const nextT = state.videoTime + stepMs / 1000
     if (nextT >= end) {
       state.videoTime = start
@@ -1351,7 +1406,7 @@ export function toggleVideoPlay(): void {
     } else {
       await seekVideo(nextT, true)
     }
-    if (state.videoPlaying) {
+    if (gen === playGen && state.videoPlaying) {
       playTimer = setTimeout(() => { void tick() }, stepMs)
     }
   }
@@ -1437,10 +1492,15 @@ export async function setLutEnabled(enabled: boolean): Promise<void> {
   } catch { /* ignore */ }
 }
 
+let lutStrengthSeq = 0
+
 export async function setLutStrength(strength: number, commit = false): Promise<void> {
+  const seq = ++lutStrengthSeq
+  const tabAtStart = state.activeTabId
   if (state.lutInfo) state.lutInfo.strength = strength
   try {
     const r = await api.configLutApi({ strength })
+    if (seq !== lutStrengthSeq || state.activeTabId !== tabAtStart) return
     state.lutInfo = r.lut
     if (state.loaded) {
       if (commit) sendFull()
@@ -1597,8 +1657,13 @@ export function toggleBlackwhite(): void {
 }
 
 export async function saveBrowser(format: string): Promise<void> {
-  await api.renderDownload(state.adjustments, format, `fernlens.${format}`)
-  state.status = `已下载 fernlens.${format}`
+  try {
+    await api.renderDownload(state.adjustments, format, `fernlens.${format}`)
+    state.status = `已下载 fernlens.${format}`
+  } catch (err) {
+    state.status = `保存失败：${err instanceof Error ? err.message : err}`
+    throw err
+  }
 }
 
 function _mergeAdjInto(target: AdjustmentsLike, d: Record<string, unknown>, allowBlackwhite: boolean): void {
@@ -1612,9 +1677,10 @@ function _mergeAdjInto(target: AdjustmentsLike, d: Record<string, unknown>, allo
     for (const ch of CURVE_CHANNELS) {
       const pts = curves[ch]
       if (Array.isArray(pts)) {
-        target.curves[ch] = pts
+        const cleaned = pts
           .filter((p): p is [number, number] => Array.isArray(p) && p.length === 2)
           .map(([x, y]) => [Number(x) || 0, Number(y) || 0] as [number, number])
+        if (cleaned.length >= 2) target.curves[ch] = cleaned
       }
     }
   }
@@ -1704,6 +1770,7 @@ export function applyAiMaskOps(ops: AiMaskOp[], commit = true): string[] {
       const count = state.adjustments.masks.length
       state.adjustments.masks = []
       state.maskSelected = null
+      state.maskSubSelected = null
       if (state.editMode === 'mask') state.editMode = null
       logs.push(tx(`已清空全部蒙版（${count} 个）`, `Cleared all masks (${count})`))
       continue
@@ -1713,8 +1780,13 @@ export function applyAiMaskOps(ops: AiMaskOp[], commit = true): string[] {
       const idx = findTargetIdx(op)
       if (idx >= 0) {
         const [removed] = state.adjustments.masks.splice(idx, 1)
-        if (state.maskSelected === idx) state.maskSelected = null
-        else if (state.maskSelected !== null && state.maskSelected > idx) state.maskSelected--
+        if (state.maskSelected === idx) {
+          state.maskSelected = null
+          state.maskSubSelected = null
+          if (state.editMode === 'mask') state.editMode = null
+        } else if (state.maskSelected !== null && state.maskSelected > idx) {
+          state.maskSelected--
+        }
         logs.push(tx(`删除蒙版「${removed.name}」`, `Deleted mask "${removed.name}"`))
       }
       continue
@@ -2333,7 +2405,9 @@ export function setDofPicking(on: boolean): void {
   state.dofPicking = on
   if (on) {
     state.pickTarget = null
-    if (state.editMode === 'stamp') state.editMode = null
+    if (state.editMode === 'stamp' || state.editMode === 'mask' || state.editMode === 'crop') {
+      state.editMode = null
+    }
   }
 }
 
@@ -2937,6 +3011,9 @@ export async function applyCrop(): Promise<void> {
     state.width = r.width
     state.height = r.height
     state.serial++
+    state.dofActive = false
+    state.dofFocusPt = null
+    state.dofPreviewPng = ''
     state.editMode = null
     state.cropRect = null
     state.cropAngle = 0
@@ -2946,7 +3023,8 @@ export async function applyCrop(): Promise<void> {
       : tx(`已应用裁剪（${r.width} × ${r.height}）`, `Crop applied (${r.width} × ${r.height})`)
     _refreshAfterGeometry()
     triggerZoom('fit')
-    notifyCommittedLabeled(tx('裁剪/拉直', 'Crop / Straighten'))
+    beginHistory(tx('裁剪/拉直', 'Crop / Straighten'), true)
+    sendFull()
   } catch (err) {
     state.status = `${tx('裁剪失败：', 'Crop failed: ')}${err instanceof Error ? err.message : err}`
   } finally {
@@ -2964,6 +3042,9 @@ export async function rotate90(clockwise: boolean): Promise<void> {
     state.width = r.width
     state.height = r.height
     state.serial++
+    state.dofActive = false
+    state.dofFocusPt = null
+    state.dofPreviewPng = ''
     if (state.editMode === 'crop') {
       state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
       state.cropAngle = 0
@@ -2972,7 +3053,8 @@ export async function rotate90(clockwise: boolean): Promise<void> {
     _refreshAfterGeometry()
     triggerZoom('fit')
     const lbl = clockwise ? tx('右转 90°', 'Rotate 90° R') : tx('左转 90°', 'Rotate 90° L')
-    notifyCommittedLabeled(lbl)
+    beginHistory(lbl, true)
+    sendFull()
     state.status = clockwise ? tx('已右转 90°', 'Rotated 90° clockwise') : tx('已左转 90°', 'Rotated 90° counter-clockwise')
   } catch (err) {
     state.status = `${tx('旋转失败：', 'Rotate failed: ')}${err instanceof Error ? err.message : err}`
@@ -2991,13 +3073,17 @@ export async function rotate180(): Promise<void> {
     state.width = r.width
     state.height = r.height
     state.serial++
+    state.dofActive = false
+    state.dofFocusPt = null
+    state.dofPreviewPng = ''
     if (state.editMode === 'crop') {
       state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
       state.cropAngle = 0
       if (state.cropAspect !== 'free') state.cropRect = constrainCropRect(state.cropRect)
     }
     _refreshAfterGeometry()
-    notifyCommittedLabeled(tx('旋转 180°', 'Rotate 180°'))
+    beginHistory(tx('旋转 180°', 'Rotate 180°'), true)
+    sendFull()
     state.status = tx('已旋转 180°', 'Rotated 180°')
   } catch (err) {
     state.status = `${tx('旋转失败：', 'Rotate failed: ')}${err instanceof Error ? err.message : err}`
@@ -3016,6 +3102,9 @@ export async function flipImage(horizontal: boolean): Promise<void> {
     state.width = r.width
     state.height = r.height
     state.serial++
+    state.dofActive = false
+    state.dofFocusPt = null
+    state.dofPreviewPng = ''
     if (state.editMode === 'crop') {
       state.cropRect = { x0: 0, y0: 0, x1: 1, y1: 1 }
       state.cropAngle = 0
@@ -3023,7 +3112,8 @@ export async function flipImage(horizontal: boolean): Promise<void> {
     }
     _refreshAfterGeometry()
     const lbl = horizontal ? tx('水平翻转', 'Flip Horizontal') : tx('垂直翻转', 'Flip Vertical')
-    notifyCommittedLabeled(lbl)
+    beginHistory(lbl, true)
+    sendFull()
     state.status = horizontal ? tx('已水平翻转', 'Flipped horizontally') : tx('已垂直翻转', 'Flipped vertically')
   } catch (err) {
     state.status = `${tx('翻转失败：', 'Flip failed: ')}${err instanceof Error ? err.message : err}`
@@ -3042,6 +3132,7 @@ export function constrainCropRect(
   if (ratio === null) return rect
   const transposed = state.cropAspect.endsWith(':t')
   const w = state.width, h = state.height
+  if (w <= 0 || h <= 0) return rect
   let target: number
   if (ratio === 0) {
     target = w / h                                  // 原始比例

@@ -322,11 +322,19 @@ export function openExternalUrl(url: string): void {
   }
 }
 
+function extFromPath(filePath: string): string {
+  const base = filePath.split(/[/\\]/).pop() || ''
+  const dot = base.lastIndexOf('.')
+  const ext = dot >= 0 ? base.slice(dot + 1).toLowerCase() : 'png'
+  if (ext === 'jpeg') return 'jpg'
+  if (ext === 'jpg' || ext === 'png' || ext === 'webp' || ext === 'tif' || ext === 'tiff') return ext
+  return 'png'
+}
+
 /** Electron：按已知路径直接渲染并写回（用于「文件 → 保存」）。 */
 export async function saveDesktopToPath(adjustments: Adjustments, filePath: string): Promise<string | null> {
   if (!native || !filePath) return null
-  const ext = (filePath.split('.').pop() || 'png').toLowerCase()
-  const format = ext === 'jpeg' ? 'jpg' : ext
+  const format = extFromPath(filePath)
   const bytes = await renderBytes(adjustments, format)
   await native.writeFile(filePath, new Uint8Array(bytes))
   return filePath
@@ -343,8 +351,7 @@ export async function saveDesktop(adjustments: Adjustments, defaultName = 'fernl
   if (!native) return null
   const path = await native.saveImageDialog(defaultName)
   if (!path) return null
-  const ext = (path.split('.').pop() || 'png').toLowerCase()
-  const format = ext === 'jpeg' ? 'jpg' : ext
+  const format = extFromPath(path)
   const bytes = await renderBytes(adjustments, format)
   await native.writeFile(path, new Uint8Array(bytes))
   return path
@@ -745,7 +752,7 @@ export function resolveActiveModel(c: AiConfig, role: 'llm' | 'image'): AiModelR
       return { providerId: llmEntries[0].providerId, model: llmEntries[0].model }
     }
   } else if (role === 'image') {
-    const imgEntry = allEntries.find((e) => e.kind === 'image')
+    const imgEntry = allEntries.find((e) => e.kind === 'image' || e.kind === 'both')
     if (imgEntry) {
       return { providerId: imgEntry.providerId, model: imgEntry.model }
     }
@@ -928,18 +935,39 @@ export class RenderSocket {
   private ws: WebSocket | null = null
   private retry = 0
   private closed = false
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private subscribedTabId = activeClientTabId
   onFrame: ((rid: number, isFull: boolean, jpeg: ArrayBuffer) => void) | null = null
   onEvent: ((ev: ServerEvent) => void) | null = null
   onState: ((connected: boolean) => void) | null = null
 
   connect(): void {
     this.closed = false
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.ws) {
+      const old = this.ws
+      this.ws = null
+      old.onclose = null
+      old.onerror = null
+      try { old.close() } catch { /* 忽略 */ }
+    }
     const base = (backendBase || location.origin).replace(/^http/, 'ws')
-    const url = `${base}/ws${authToken ? `?token=${encodeURIComponent(authToken)}` : ''}`
+    const params = new URLSearchParams()
+    if (authToken) params.set('token', authToken)
+    if (this.subscribedTabId) params.set('tab_id', this.subscribedTabId)
+    const qs = params.toString()
+    const url = `${base}/ws${qs ? `?${qs}` : ''}`
     const ws = new WebSocket(url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
-    ws.onopen = () => { this.retry = 0; this.onState?.(true) }
+    ws.onopen = () => {
+      this.retry = 0
+      this.subscribe(this.subscribedTabId)
+      this.onState?.(true)
+    }
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         if (ev.data.byteLength <= 5) return
@@ -952,13 +980,25 @@ export class RenderSocket {
       }
     }
     ws.onclose = () => {
+      if (this.ws !== ws) return
       this.ws = null
       this.onState?.(false)
       if (!this.closed && this.retry < 8) {
-        setTimeout(() => this.connect(), 400 * 2 ** this.retry++)
+        const delay = 400 * 2 ** this.retry++
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null
+          this.connect()
+        }, delay)
       }
     }
     ws.onerror = () => ws.close()
+  }
+
+  subscribe(tabId: string): void {
+    this.subscribedTabId = tabId || 'default'
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'subscribe', tab_id: this.subscribedTabId }))
+    }
   }
 
   sendRender(rid: number, kind: 'preview' | 'full', adjustments: unknown, edge = 0): void {
@@ -971,6 +1011,15 @@ export class RenderSocket {
 
   close(): void {
     this.closed = true
-    this.ws?.close()
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const ws = this.ws
+    this.ws = null
+    if (ws) {
+      ws.onclose = null
+      ws.close()
+    }
   }
 }

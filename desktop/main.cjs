@@ -30,14 +30,17 @@ const VIDEO_FILTERS = [
   { name: '视频文件', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'flv', 'wmv', 'mpg', 'mpeg'] },
 ]
 
+const allowedSavePaths = new Set<string>()
+
 function killBackend() {
   if (!backend) return
-  const pid = backend.pid
+  const child = backend
+  const pid = child.pid
   backend = null
   if (IS_WIN) {
     exec(`taskkill /pid ${pid} /T /F`, () => {})
   } else {
-    try { process.kill(-pid) } catch { try { backend.kill() } catch {} }
+    try { process.kill(-pid) } catch { try { child.kill() } catch {} }
   }
 }
 
@@ -62,11 +65,24 @@ function startBackend() {
     // POSIX 上 detached 让 sidecar 自成进程组，killBackend 的 kill(-pid) 才能连带子进程
     const child = spawn(exe, args, { cwd, windowsHide: true, detached: !IS_WIN })
     let buf = ''
-    const timer = setTimeout(() => reject(new Error('后端启动超时')), 30000)
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error('后端启动超时'))
+    }, 30000)
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        reject(new Error(`无法启动后端进程：${err.message}`))
+      }
+    })
     child.stdout.on('data', (chunk) => {
       buf += chunk.toString()
       const m = buf.match(/FERNLENS_SERVER_READY (http:\/\/127\.0\.0\.1:(\d+))(?: token=(\S+))?/)
-      if (m) {
+      if (m && !settled) {
+        settled = true
         clearTimeout(timer)
         resolve({ url: m[1], token: m[3] || '', child })
       }
@@ -74,6 +90,12 @@ function startBackend() {
     child.stderr.on('data', (chunk) => console.error('[backend]', chunk.toString().trim()))
     child.on('exit', (code) => {
       backend = null
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        reject(new Error(`后端进程提前退出（code=${code}）`))
+        return
+      }
       if (!quitting && mainWindow) {
         dialog.showErrorBox('FernLens', `渲染服务异常退出（code=${code}），应用将关闭。`)
         app.quit()
@@ -235,7 +257,9 @@ ipcMain.handle('save-image-dialog', async (_ev, { defaultName }) => {
       { name: 'TIFF', extensions: ['tif'] },
     ],
   })
-  return r.canceled || !r.filePath ? null : r.filePath
+  if (r.canceled || !r.filePath) return null
+  allowedSavePaths.add(path.resolve(r.filePath))
+  return r.filePath
 })
 
 ipcMain.handle('save-video-dialog', async (_ev, { defaultName }) => {
@@ -244,11 +268,20 @@ ipcMain.handle('save-video-dialog', async (_ev, { defaultName }) => {
     defaultPath: defaultName || 'fernlens_graded.mp4',
     filters: [{ name: 'MP4 视频', extensions: ['mp4'] }],
   })
-  return r.canceled || !r.filePath ? null : r.filePath
+  if (r.canceled || !r.filePath) return null
+  allowedSavePaths.add(path.resolve(r.filePath))
+  return r.filePath
 })
 
 ipcMain.handle('write-file', async (_ev, { filePath, bytes }) => {
-  await fs.promises.writeFile(filePath, Buffer.from(bytes))
+  if (typeof filePath !== 'string' || !filePath) {
+    throw new Error('无效的保存路径')
+  }
+  const resolved = path.resolve(filePath)
+  if (!allowedSavePaths.has(resolved)) {
+    throw new Error('未授权的写入路径（请通过保存对话框选择目标文件）')
+  }
+  await fs.promises.writeFile(resolved, Buffer.from(bytes))
   return true
 })
 

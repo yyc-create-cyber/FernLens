@@ -428,29 +428,34 @@ def _mul_(out: np.ndarray, w: np.ndarray, k: float):
 # 对比度查表：域 [0, 4]（覆盖 +2EV 内的过曝值），按 a 值缓存
 _CONTRAST_DOMAIN = 4.0
 _CONTRAST_LUTS: dict = {}
+_CONTRAST_LOCK = threading.Lock()
 
 
 def _contrast_lut(a: float) -> np.ndarray | None:
     """按对比度系数生成 65536 项查表（返回 None 时走逐点解析式）。
 
     与 apply_contrast 的解析式逐点等价：量化误差 < 1e-4，落在 8 位输出上
-    基本不可见；域 [0,4] 之外按端点取值（这些值最终都会被裁剪掉）。
+    基本不可见；域 [0,4] 之外按端点取值。曲线非线性部分钳制到 [0,1]，
+    避免过曝像素（v > 1）在 smoothstep 下发生日光化反转（变黑/炸白）。
     """
     key = round(float(a), 5)
-    hit = _CONTRAST_LUTS.get(key)
-    if hit is not None:
-        return hit
+    with _CONTRAST_LOCK:
+        hit = _CONTRAST_LUTS.get(key)
+        if hit is not None:
+            return hit
     v = np.linspace(0.0, _CONTRAST_DOMAIN, 65536, dtype=np.float64)
-    s = v * v * (3.0 - 2.0 * v)                      # smoothstep(v)
+    vc = np.clip(v, 0.0, 1.0)
+    s = vc * vc * (3.0 - 2.0 * vc)                   # smoothstep(clamp(v, 0, 1))
     if a > 0:
-        s2 = s * s * (3.0 - 2.0 * s)                 # smoothstep(smoothstep(v))
+        s2 = s * s * (3.0 - 2.0 * s)                 # smoothstep(smoothstep(vc))
         out = v * (1.0 - a) + s2 * a
     else:
-        out = v + (2.0 * a) * v * (1.0 - v) * (v - 0.5)
+        out = v + (2.0 * a) * vc * (1.0 - vc) * (vc - 0.5)
     lut = np.ascontiguousarray(out.astype(np.float32).reshape(-1, 1))
-    if len(_CONTRAST_LUTS) > 24:
-        _CONTRAST_LUTS.clear()
-    _CONTRAST_LUTS[key] = lut
+    with _CONTRAST_LOCK:
+        if len(_CONTRAST_LUTS) > 24:
+            _CONTRAST_LUTS.clear()
+        _CONTRAST_LUTS[key] = lut
     return lut
 
 
@@ -508,29 +513,30 @@ def apply_contrast(img: np.ndarray, amount: float) -> np.ndarray:
         np.rint(idx, out=idx)
         return cv2.LUT(idx.astype(np.uint16), lut)
     v = out
+    vc = np.clip(v, np.float32(0.0), np.float32(1.0))
 
-    # smoothstep(v) = 3v² - 2v³
-    t2 = v * v
+    # smoothstep(clamp(v, 0, 1)) = 3vc² - 2vc³
+    t2 = vc * vc
     t2 *= np.float32(2.0)
-    t2 *= v                          # t2 = 2v³
-    s = v * v
-    s *= np.float32(3.0)             # s = 3v²
-    s -= t2                          # s = smoothstep(v)
+    t2 *= vc                         # t2 = 2vc³
+    s = vc * vc
+    s *= np.float32(3.0)             # s = 3vc²
+    s -= t2                          # s = smoothstep(vc)
 
     if a > 0:
-        # smoothstep(smoothstep(v))：枢轴斜率 2.25、端点趋平，接近 LR 的 +100 手感
+        # smoothstep(smoothstep(vc))：枢轴斜率 2.25、端点趋平，接近 LR 的 +100 手感
         u2 = s * s
         u2 *= np.float32(2.0)
         u2 *= s                      # 2s³
         s2 = s * s
         s2 *= np.float32(3.0)        # 3s²
-        s2 -= u2                     # smoothstep(smoothstep(v))
+        s2 -= u2                     # smoothstep(smoothstep(vc))
         out = v * (np.float32(1.0) - a) + s2 * a
     else:
-        # v + c·v(1-v)(v-0.5)，c = 2a ∈ [-2, 0]：枢轴斜率降到 0.5，端点斜率 ≤ 2，保持单调
+        # v + c·vc(1-vc)(vc-0.5)，c = 2a ∈ [-2, 0]：枢轴斜率降到 0.5，端点保持单调
         c = np.float32(2.0) * a
-        t = v * (np.float32(1.0) - v)
-        t *= (v - np.float32(0.5))
+        t = vc * (np.float32(1.0) - vc)
+        t *= (vc - np.float32(0.5))
         out = v + c * t
     return out
 
@@ -873,6 +879,7 @@ def _curve_tables(curves: dict) -> list:
 
 
 _CURVE_LUT3: dict = {}
+_CURVE_LUT3_LOCK = threading.Lock()
 
 
 def _curve_lut3(tabs: list) -> np.ndarray:
@@ -882,14 +889,16 @@ def _curve_lut3(tabs: list) -> np.ndarray:
     split/merge 两次整幅数据拷贝（0.96MP 约省 8ms）。
     """
     key = id(tabs)
-    hit = _CURVE_LUT3.get(key)
-    if hit is not None and hit[0] is tabs:
-        return hit[1]
+    with _CURVE_LUT3_LOCK:
+        hit = _CURVE_LUT3.get(key)
+        if hit is not None and hit[0] is tabs:
+            return hit[1]
     lut3 = np.ascontiguousarray(
         np.concatenate(tabs, axis=1).reshape(1, 65536, 3), dtype=np.float32)
-    if len(_CURVE_LUT3) > 16:
-        _CURVE_LUT3.clear()
-    _CURVE_LUT3[key] = (tabs, lut3)
+    with _CURVE_LUT3_LOCK:
+        if len(_CURVE_LUT3) > 16:
+            _CURVE_LUT3.clear()
+        _CURVE_LUT3[key] = (tabs, lut3)
     return lut3
 
 
@@ -1517,12 +1526,13 @@ def _radial_mask(m: "MaskState", shape) -> np.ndarray:
 
 
 def _feather_canvas_mask(canvas: np.ndarray, feather: float) -> np.ndarray:
-    """对二值/抗锯齿画布蒙版应用可分离高斯羽化（大图先降采样再上采样）。"""
+    """对二值/抗锯齿画布蒙版应用可分离高斯羽化（大羽化半径时适度降采样以提速）。"""
     h, w = canvas.shape[:2]
     short = max(min(w, h), 1)
     fpx = min(float(feather) / 100.0 * short * 0.15, 160.0)
     if fpx > 0.6 and canvas.max() > 0:
-        s = 8 if min(h, w) >= 160 else 1
+        # 按羽化半径平滑决定降采样倍率，避免 min(h,w)=160 处从 s=8 骤跳到 s=1
+        s = max(1, min(8, int(fpx // 4)))
         if s > 1:
             sh, sw = max(1, h // s), max(1, w // s)
             small = cv2.resize(canvas, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -1732,8 +1742,7 @@ class MaskRenderer:
                 if self._full[index] is None:   # 双重检查：并行时只上采样一次
                     coarse = self._coarse[index]
                     if coarse is None:
-                        coarse = render_mask(self.masks[index], (y1 - y0, width))
-                        self._full[index] = coarse
+                        return render_mask(self.masks[index], (y1 - y0, width))
                     else:
                         h, w = self.shape
                         self._full[index] = cv2.resize(coarse, (w, h),
@@ -1850,11 +1859,13 @@ def apply_masked_adjustments(img: np.ndarray, masks, renderer: "MaskRenderer | N
 
 
 def _mask_effect_strengths(params) -> dict:
-    """效果强度的整图级记账：全局与所有蒙版局部取最大（分块/halo 依据）。"""
+    """效果强度的整图级记账：全局与所有启用蒙版局部取最大（分块/halo 依据）。"""
     masks = getattr(params, "masks", [])
     out = {f: abs(float(getattr(params, f, 0.0)))
            for f in EFFECT_FIELDS}
     for m in masks:
+        if not getattr(m, "enabled", True):
+            continue
         for f in EFFECT_FIELDS:
             out[f] = max(out[f], abs(float(getattr(m.adj, f, 0.0))))
     return out
@@ -1897,19 +1908,29 @@ def copy_patch(img: np.ndarray, src_rect, dst_rect, feather: float = 0.2) -> Non
     先把源区域 resize 成独立数组再混合，源/目标重叠安全。
     """
     h, w = img.shape[:2]
+    if h < 1 or w < 1:
+        return
 
     def clamp_rect(r):
         x0, x1 = sorted((float(r[0]), float(r[2])))
         y0, y1 = sorted((float(r[1]), float(r[3])))
-        ix0 = int(round(max(0.0, x0)))
-        iy0 = int(round(max(0.0, y0)))
-        ix1 = int(round(min(float(w), x1)))
-        iy1 = int(round(min(float(h), y1)))
-        return ix0, iy0, max(ix0 + 2, ix1), max(iy0 + 2, iy1)
+        ix0 = int(round(max(0.0, min(float(w), x0))))
+        iy0 = int(round(max(0.0, min(float(h), y0))))
+        ix1 = int(round(max(0.0, min(float(w), x1))))
+        iy1 = int(round(max(0.0, min(float(h), y1))))
+        if ix1 <= ix0 or iy1 <= iy0:
+            return None
+        return ix0, iy0, ix1, iy1
 
-    sx0, sy0, sx1, sy1 = clamp_rect(src_rect)
-    dx0, dy0, dx1, dy1 = clamp_rect(dst_rect)
+    sr = clamp_rect(src_rect)
+    dr = clamp_rect(dst_rect)
+    if sr is None or dr is None:
+        return
+    sx0, sy0, sx1, sy1 = sr
+    dx0, dy0, dx1, dy1 = dr
     dw, dh = dx1 - dx0, dy1 - dy0
+    if dw <= 0 or dh <= 0:
+        return
     patch = cv2.resize(img[sy0:sy1, sx0:sx1], (dw, dh),
                        interpolation=cv2.INTER_LINEAR)
 
@@ -2253,8 +2274,11 @@ def _remap_ai_grid(m: "MaskState", map_point, swap_dims: bool = False) -> None:
     M = _fit_affine(map_point)                     # 旧归一化 -> 新归一化
     if M is None:
         return
-    Minv = np.linalg.inv(
-        np.concatenate([M, [[0.0, 0.0, 1.0]]], axis=0))             # 新 -> 旧
+    try:
+        Minv = np.linalg.inv(
+            np.concatenate([M, [[0.0, 0.0, 1.0]]], axis=0))         # 新 -> 旧
+    except np.linalg.LinAlgError:
+        return
     ngw, ngh = (gh, gw) if swap_dims else (gw, gh)
     xs = (np.arange(ngw, dtype=np.float32) + 0.5) / ngw
     ys = (np.arange(ngh, dtype=np.float32) + 0.5) / ngh
@@ -2299,8 +2323,11 @@ def _remap_ai_mask_png(m: "MaskState", map_point) -> None:
     M = _fit_affine(map_point)                     # 旧坐标 = M · [新坐标; 1] 的逆？
     if M is None:
         return
-    Minv = np.linalg.inv(
-        np.concatenate([M, [[0.0, 0.0, 1.0]]], axis=0))             # 新 -> 旧
+    try:
+        Minv = np.linalg.inv(
+            np.concatenate([M, [[0.0, 0.0, 1.0]]], axis=0))         # 新 -> 旧
+    except np.linalg.LinAlgError:
+        return
     xs = (np.arange(w, dtype=np.float32) + 0.5) / w
     ys = (np.arange(h, dtype=np.float32) + 0.5) / h
     nx, ny = np.meshgrid(xs, ys)
@@ -2416,8 +2443,8 @@ def crop_rotate(rgb: np.ndarray, rect_norm, angle_deg: float = 0.0,
     x1 = int(round(float(np.clip(rect_norm[2], 0.0, 1.0)) * w))
     y1 = int(round(float(np.clip(rect_norm[3], 0.0, 1.0)) * h))
     x0, x1 = sorted((x0, x1)); y0, y1 = sorted((y0, y1))
-    x0, y0 = max(0, x0), max(0, y0)
-    x1, y1 = min(w, x1), min(h, y1)
+    x0, y0 = max(0, min(w - 1, x0)), max(0, min(h - 1, y0))
+    x1, y1 = max(x0 + 1, min(w, x1)), max(y0 + 1, min(h, y1))
     out = np.ascontiguousarray(rotated[y0:y1, x0:x1])
     nw, nh = max(x1 - x0, 1), max(y1 - y0, 1)
 
@@ -2642,7 +2669,7 @@ def _process_rows(params, lin: np.ndarray, y0: int, y1: int, pad: int,
     out = apply_pickers(out, params.pickers)                          # 6. 取色器
     if params.blackwhite:                                            # 7. 黑白
         out = apply_blackwhite(out, params.blackwhite)
-    if out is lin or out is tone or out.base is lin or out.base is tone:
+    if np.shares_memory(out, lin) or (tone is not None and np.shares_memory(out, tone)):
         # 全链恒等时 out 仍是 lin（或其切片视图），裁剪不能写进输入缓存
         out = out.copy()
     np.clip(out, 0.0, 1.0, out=out)
@@ -2654,6 +2681,19 @@ class CancelledError(RuntimeError):
     """渲染被协作取消（如窗口关闭时停止后台线程）；调用方应静默丢弃结果。"""
 
 
+def _max_mask_denoise(params) -> float:
+    best = 0.0
+    for m in getattr(params, "masks", []) or []:
+        if not getattr(m, "enabled", True):
+            continue
+        best = max(best, abs(float(getattr(m.adj, "denoise", 0.0))))
+    return best
+
+
+_CV2_THREADS_LOCK = threading.Lock()
+_CV2_THREADS_ACTIVE = 0
+
+
 def _process_band(params, lin: np.ndarray, tone=None,
                   auto_tone: bool = True,
                   skip_denoise: bool = False) -> np.ndarray:
@@ -2663,8 +2703,8 @@ def _process_band(params, lin: np.ndarray, tone=None,
         tone = _compute_tone(params, lin)
     renderer = MaskRenderer(params.masks, lin.shape[:2]) if params.masks else None
     low_res = LowResRenderer(lin, bool(eff["clarity"]))
-    stats = GlobalStats(lin, bool(eff["dehaze"]),
-                        0.0 if skip_denoise else eff["denoise"])
+    dn_for_stats = _max_mask_denoise(params) if skip_denoise else eff["denoise"]
+    stats = GlobalStats(lin, bool(eff["dehaze"]), dn_for_stats)
     return _process_rows(params, lin, 0, lin.shape[0], 0, renderer, low_res,
                          stats, tone, skip_denoise=skip_denoise)
 
@@ -2689,6 +2729,7 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
     should_cancel 为可选回调：返回 True 时尽快抛出 CancelledError 中止渲染
     （在分块之间检查；GPU 内核与单个分块内部不可中断）。
     """
+    global _CV2_THREADS_ACTIVE
     if params.is_default():
         return linear_to_rgb8(lin)
 
@@ -2736,9 +2777,11 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
     parallel = workers > 1 and h > 2 * pad
 
     # 自己按行分块并行时，限制 OpenCV 内部线程，避免 8x16 线程互相争抢；
-    # 渲染结束后恢复默认值，避免影响 GUI 线程的解码/缩放等 cv2 调用
+    # 使用引用计数避免并发渲染相互覆盖线程数设置
     if parallel:
-        cv2.setNumThreads(_CV2_THREADS if heavy else 1)
+        with _CV2_THREADS_LOCK:
+            _CV2_THREADS_ACTIVE += 1
+            cv2.setNumThreads(_CV2_THREADS if heavy else 1)
     try:
         if not parallel:
             if should_cancel is not None and should_cancel():
@@ -2751,8 +2794,8 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
         bounds = np.linspace(0, h, workers + 1).astype(int)
         renderer = MaskRenderer(params.masks, (h, w)) if params.masks else None
         low_res = LowResRenderer(lin, bool(eff["clarity"]))
-        stats = GlobalStats(lin, bool(eff["dehaze"]),
-                            0.0 if skip_denoise else eff["denoise"])
+        dn_for_stats = _max_mask_denoise(params) if skip_denoise else eff["denoise"]
+        stats = GlobalStats(lin, bool(eff["dehaze"]), dn_for_stats)
 
         def work(i: int):
             if should_cancel is not None and should_cancel():
@@ -2770,7 +2813,10 @@ def process_linear(params, lin: np.ndarray, should_cancel=None) -> np.ndarray:
         return out
     finally:
         if parallel:
-            cv2.setNumThreads(_CV2_DEFAULT_THREADS)
+            with _CV2_THREADS_LOCK:
+                _CV2_THREADS_ACTIVE = max(0, _CV2_THREADS_ACTIVE - 1)
+                if _CV2_THREADS_ACTIVE == 0:
+                    cv2.setNumThreads(_CV2_DEFAULT_THREADS)
 
 
 def process(params, rgb8: np.ndarray, should_cancel=None) -> np.ndarray:

@@ -1379,13 +1379,19 @@ function onPointerMove(e: PointerEvent): void {
       const g = linearGeom(m, d)
       const img = screenToImg(lp.x, lp.y)
       if (drag.which === 1) {
-        // 中线：整体平移
-        const dxn = (img.x - g.mid.x) / d.w
-        const dyn = (img.y - g.mid.y) / d.h
-        m.x1 = Math.min(1, Math.max(0, m.x1 + dxn))
-        m.x2 = Math.min(1, Math.max(0, m.x2 + dxn))
-        m.y1 = Math.min(1, Math.max(0, m.y1 + dyn))
-        m.y2 = Math.min(1, Math.max(0, m.y2 + dyn))
+        // 中线：整体平移（联合钳制位移，避免贴边压缩渐变宽度）
+        const dxRaw = (img.x - g.mid.x) / d.w
+        const dyRaw = (img.y - g.mid.y) / d.h
+        const dxMin = Math.max(-m.x1, -m.x2)
+        const dxMax = Math.min(1 - m.x1, 1 - m.x2)
+        const dyMin = Math.max(-m.y1, -m.y2)
+        const dyMax = Math.min(1 - m.y1, 1 - m.y2)
+        const dxn = Math.min(dxMax, Math.max(dxMin, dxRaw))
+        const dyn = Math.min(dyMax, Math.max(dyMin, dyRaw))
+        m.x1 += dxn
+        m.x2 += dxn
+        m.y1 += dyn
+        m.y2 += dyn
       } else {
         // 端线：沿轴移动该线（另一端固定，保持最小长度）
         const anchor = drag.which === 0 ? g.p2 : g.p1
@@ -1433,13 +1439,13 @@ function onPointerMove(e: PointerEvent): void {
       if (drag.axis === 'long') {
         const rx = Math.max(4, dist({ x: 0, y: 0 }, { x: dxp, y: dyp }))
         const R = Math.sqrt(rx * g.ry)
-        m.radius = Math.max(0.01, R / shortSide(d))
-        m.aspect = Math.max(0.05, Math.min(20, rx / Math.max(g.ry, 1e-3)))
+        m.radius = Math.max(0.01, Math.min(1.5, R / shortSide(d)))
+        m.aspect = Math.max(0.1, Math.min(5, rx / Math.max(g.ry, 1e-3)))
       } else {
         const ry = Math.max(4, dist({ x: 0, y: 0 }, { x: dxp, y: dyp }))
         const R = Math.sqrt(g.rx * ry)
-        m.radius = Math.max(0.01, R / shortSide(d))
-        m.aspect = Math.max(0.05, Math.min(20, g.rx / Math.max(ry, 1e-3)))
+        m.radius = Math.max(0.01, Math.min(1.5, R / shortSide(d)))
+        m.aspect = Math.max(0.1, Math.min(5, g.rx / Math.max(ry, 1e-3)))
       }
       maskGeometryChanged()
       break
@@ -1499,10 +1505,16 @@ function onPointerMove(e: PointerEvent): void {
   redraw()
 }
 
+function safeReleaseCapture(e: PointerEvent): void {
+  if (canvas.value?.hasPointerCapture(e.pointerId)) {
+    canvas.value.releasePointerCapture(e.pointerId)
+  }
+}
+
 function onPointerUp(e: PointerEvent): void {
   altDown = e.altKey
   if (!drag) {
-    canvas.value?.releasePointerCapture(e.pointerId)
+    safeReleaseCapture(e)
     return
   }
   const d = displayFrame()
@@ -1522,7 +1534,7 @@ function onPointerUp(e: PointerEvent): void {
   if (drag.kind === 'stamp-brush') {
     const { srcStart, points } = drag
     drag = null
-    canvas.value?.releasePointerCapture(e.pointerId)
+    safeReleaseCapture(e)
     redraw()
     void applyStampStroke(srcStart, points)
     return
@@ -1535,7 +1547,14 @@ function onPointerUp(e: PointerEvent): void {
     maskGeometryCommitted()
   }
   drag = null
-  canvas.value?.releasePointerCapture(e.pointerId)
+  safeReleaseCapture(e)
+  redraw()
+}
+
+function onPointerCancel(e: PointerEvent): void {
+  if (drag?.kind === 'mask-brush') brushStrokeCommitted(drag.index)
+  drag = null
+  safeReleaseCapture(e)
   redraw()
 }
 
@@ -1552,7 +1571,12 @@ function onDblClick(): void {
 }
 
 function onKey(e: KeyboardEvent): void {
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+  const target = e.target as HTMLElement | null
+  if (target instanceof HTMLInputElement
+      || target instanceof HTMLTextAreaElement
+      || target instanceof HTMLSelectElement
+      || target?.isContentEditable) return
+  if (store.aiSettingsOpen || store.aiChatOpen || store.aiStudioOpen || store.prefsOpen) return
   if (e.key === 'Alt') { altDown = true; if (store.editMode === 'stamp') redraw() }
   if (e.key === '0') zoomFit()
   else if (e.key === '1') zoomOneToOne()
@@ -1637,6 +1661,7 @@ const cursorClass = computed(() => {
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
+      @pointercancel="onPointerCancel"
       @pointerleave="() => { mouseImg = null; if (store.editMode === 'stamp') redraw() }"
       @dblclick="onDblClick"
       @contextmenu.prevent

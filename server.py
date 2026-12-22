@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import dataclasses
+import importlib.util
 import io
 import itertools
 import json
+import math
 import os
 import secrets
 import socket
@@ -61,11 +64,7 @@ try:
 except ImportError:        # 与旧版一致：rawpy 可选，缺失只是打不开 RAW
     rawpy = None
 
-try:
-    import pyopencl  # noqa: F401  仅探测可用性
-    _HAS_PYOPENCL = True
-except ImportError:
-    _HAS_PYOPENCL = False
+_HAS_PYOPENCL = importlib.util.find_spec("pyopencl") is not None
 
 # RAW 扩展名列表
 RAW_EXTENSIONS = (".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf",
@@ -89,9 +88,10 @@ _TONE_FIELDS = ("temperature", "tint", "exposure", "contrast", "highlights",
 
 def _f(v, default=0.0) -> float:
     try:
-        return float(v)
+        x = float(v)
     except (TypeError, ValueError):
         return default
+    return x if math.isfinite(x) else default
 
 
 def adjustments_to_dict(a: Adjustments) -> dict:
@@ -104,7 +104,9 @@ def _curve_points(raw) -> list:
     for p in (raw or []):
         if isinstance(p, (list, tuple)) and len(p) == 2:
             try:
-                pts.append((float(p[0]), float(p[1])))
+                x, y = float(p[0]), float(p[1])
+                if math.isfinite(x) and math.isfinite(y):
+                    pts.append((x, y))
             except (TypeError, ValueError):
                 continue
     return pts
@@ -148,15 +150,31 @@ def _mask_adjustments_from_dict(raw) -> MaskAdjustments:
     return adj
 
 
+def _safe_xy_pair(p) -> tuple[float, float] | None:
+    if not isinstance(p, (list, tuple)) or len(p) != 2:
+        return None
+    try:
+        x, y = float(p[0]), float(p[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y)
+
+
 def _fill_mask_shape_from_dict(m, raw: dict, defaults) -> None:
     for name in ("x1", "y1", "x2", "y2", "cx", "cy", "radius", "aspect", "angle"):
         if name in raw:
             setattr(m, name, _f(raw[name], getattr(defaults, name)))
-    m.strokes = [[(float(p[0]), float(p[1])) for p in stroke
-                  if isinstance(p, (list, tuple)) and len(p) == 2]
-                 for stroke in (raw.get("strokes") or [])]
-    m.points = [(float(p[0]), float(p[1])) for p in (raw.get("points") or [])
-                if isinstance(p, (list, tuple)) and len(p) == 2]
+    strokes = []
+    for stroke in (raw.get("strokes") or []):
+        if not isinstance(stroke, (list, tuple)):
+            continue
+        parsed = [xy for p in stroke if (xy := _safe_xy_pair(p)) is not None]
+        if parsed:
+            strokes.append(parsed)
+    m.strokes = strokes
+    m.points = [xy for p in (raw.get("points") or []) if (xy := _safe_xy_pair(p)) is not None]
     if m.kind == "ai":
         try:
             gw = max(0, min(int(raw.get("grid_w") or 0), 512))
@@ -183,15 +201,21 @@ def _fill_mask_shape_from_dict(m, raw: dict, defaults) -> None:
                 m.mask_png, m.mask_w, m.mask_h = png, mw, mh
 
 
+_VALID_MASK_KINDS = ("linear", "radial", "brush", "polygon", "ai")
+
+
 def _mask_op_from_dict(raw) -> MaskOpItem:
     raw = raw or {}
     defaults = MaskOpItem()
     op_str = str(raw.get("op") or "add").strip().lower()
     if op_str not in ("add", "subtract"):
         op_str = "add"
+    kind_str = str(raw.get("kind") or defaults.kind).strip().lower()
+    if kind_str not in _VALID_MASK_KINDS:
+        kind_str = defaults.kind
     item = MaskOpItem(
         op=op_str,
-        kind=str(raw.get("kind") or defaults.kind),
+        kind=kind_str,
         name=str(raw.get("name") or ""),
         enabled=bool(raw.get("enabled", True)),
         invert=bool(raw.get("invert", False)),
@@ -205,7 +229,10 @@ def _mask_op_from_dict(raw) -> MaskOpItem:
 def _mask_from_dict(raw) -> MaskState:
     raw = raw or {}
     defaults = MaskState()
-    m = MaskState(kind=str(raw.get("kind") or defaults.kind),
+    kind_str = str(raw.get("kind") or defaults.kind).strip().lower()
+    if kind_str not in _VALID_MASK_KINDS:
+        kind_str = defaults.kind
+    m = MaskState(kind=kind_str,
                   name=str(raw.get("name") or ""),
                   enabled=bool(raw.get("enabled", True)),
                   invert=bool(raw.get("invert", False)),
@@ -675,6 +702,7 @@ class RenderLoop(threading.Thread):
         self._lin_order: list = []
         self._stopped = False
         self._req_counter = 0
+        self._urgent_queue: deque = deque()
         if not SYNC_MODE:
             self.start()
 
@@ -684,6 +712,7 @@ class RenderLoop(threading.Thread):
             self._stopped = True
             self._job = None
             self._urgent = None
+            self._urgent_queue.clear()
             self._cond.notify_all()
 
     def set_source(self, kind: str, rgb8: np.ndarray | None, tab_id: str = "default"):
@@ -726,17 +755,18 @@ class RenderLoop(threading.Thread):
                client_rid: int | None = None, edge: int = 0,
                tab_id: str = "default",
                lut: video_ops.Lut3D | None = None,
-               lut_strength: float = 0.0) -> int:
+               lut_strength: float = 0.0,
+               save_id: int | None = None) -> int:
         with self._cond:
             self._req_counter += 1
             rid = self._req_counter
             job = (rid, tab_id, kind, params.copy(),
                    self._req_counter if client_rid is None else int(client_rid),
                    max(0, int(edge or 0)),
-                   lut, float(lut_strength or 0.0))
+                   lut, float(lut_strength or 0.0), save_id)
             if not SYNC_MODE:
                 if urgent:
-                    self._urgent = job
+                    self._urgent_queue.append(job)
                 else:
                     self._job = job
                 self._cond.notify()
@@ -748,18 +778,18 @@ class RenderLoop(threading.Thread):
     def run(self):
         while True:
             with self._cond:
-                while self._urgent is None and self._job is None and not self._stopped:
+                while not self._urgent_queue and self._job is None and not self._stopped:
                     self._cond.wait(0.2)
                 if self._stopped:
                     return
-                if self._urgent is not None:
-                    job, self._urgent = self._urgent, None
+                if self._urgent_queue:
+                    job = self._urgent_queue.popleft()
                 else:
                     job, self._job = self._job, None
             self._execute(job)
 
     def _execute(self, job):
-        rid, tab_id, kind, params, client_rid, edge, lut, lut_strength = job
+        rid, tab_id, kind, params, client_rid, edge, lut, lut_strength, save_id = job
         sk = (tab_id, kind)
         with self._cond:
             src = self._sources.get(sk)
@@ -799,7 +829,7 @@ class RenderLoop(threading.Thread):
                 pass
             return
         self.on_busy(False)
-        self.on_frame(out, client_rid, kind == FULL, tab_id)
+        self.on_frame(out, client_rid, kind == FULL, tab_id, save_id=save_id)
 
 
 # ======================================================================
@@ -876,6 +906,7 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="FernLens Server", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 _state_lock = threading.Lock()
+_ws_lock = threading.Lock()
 library = Library()                     # 默认标签页图库（兼容旧测试直接访问）
 doc = Document()                        # 默认标签页当前文档
 _workspaces: dict[str, Workspace] = {"default": Workspace("default", library, doc)}
@@ -883,6 +914,7 @@ _export_jobs: dict[str, dict] = {}      # job_id -> {status, progress, ...}
 loop: RenderLoop | None = None
 _token = ""
 _clients: set = set()
+_client_tabs: dict = {}                 # ws -> subscribed tab_id (None = 未指定)
 _asyncio_loop: asyncio.AbstractEventLoop | None = None
 _pending_saves: dict = {}      # save_id -> path
 _save_ids = itertools.count(1)
@@ -891,15 +923,16 @@ _last_frames: dict = {}        # 默认标签页直方图帧缓存
 
 def _get_ws(tab_id: str = "default") -> Workspace:
     tid = (tab_id or "default").strip() or "default"
-    ws = _workspaces.get(tid)
-    if ws is None:
-        ws = Workspace(tid)
-        _workspaces[tid] = ws
-    elif tid == "default":
-        # 兼容 tests_server.py 直接重置 server.doc / server.library
-        ws.library = library
-        ws.doc = doc
-    return ws
+    with _ws_lock:
+        ws = _workspaces.get(tid)
+        if ws is None:
+            ws = Workspace(tid)
+            _workspaces[tid] = ws
+        elif tid == "default":
+            # 兼容 tests_server.py 直接重置 server.doc / server.library
+            ws.library = library
+            ws.doc = doc
+        return ws
 
 
 def _set_ws_doc(ws: Workspace, d: Document) -> None:
@@ -924,11 +957,20 @@ def _add_and_select(d: Document, tab_id: str = "default") -> int:
     return eid
 
 
+def _token_matches(candidate: str, expected: str) -> bool:
+    if not expected:
+        return True
+    return secrets.compare_digest(
+        (candidate or "").encode("utf-8"),
+        expected.encode("utf-8"),
+    )
+
+
 # ------------------------------------------------------------ 鉴权与标签页标识
 async def _auth(token: str = Query(default=""),
                 x_fernlens_token: str = Header(default="")):
-    if _token and not secrets.compare_digest(token or "", _token) \
-            and not secrets.compare_digest(x_fernlens_token or "", _token):
+    if _token and not _token_matches(token, _token) \
+            and not _token_matches(x_fernlens_token, _token):
         raise HTTPException(status_code=401, detail="bad token")
 
 
@@ -939,13 +981,30 @@ async def _tab_id(x_tab_id: str = Header(default=""),
 
 # ------------------------------------------------------------ WebSocket 广播
 def _schedule(coro):
-    if _asyncio_loop is not None:
-        _asyncio_loop.call_soon_threadsafe(_asyncio_loop.create_task, coro)
+    aloop = _asyncio_loop
+    if aloop is None or aloop.is_closed():
+        try:
+            coro.close()
+        except Exception:
+            pass
+        return
+    try:
+        aloop.call_soon_threadsafe(aloop.create_task, coro)
+    except RuntimeError:
+        try:
+            coro.close()
+        except Exception:
+            pass
 
 
-async def _send_to_clients(text: str | None = None, data: bytes | None = None):
+async def _send_to_clients(text: str | None = None, data: bytes | None = None,
+                           tab_id: str | None = None):
     dead = []
     for ws in list(_clients):
+        if tab_id is not None:
+            bound = _client_tabs.get(ws)
+            if bound is not None and bound != tab_id:
+                continue
         try:
             if text is not None:
                 await ws.send_text(text)
@@ -955,11 +1014,12 @@ async def _send_to_clients(text: str | None = None, data: bytes | None = None):
             dead.append(ws)
     for ws in dead:
         _clients.discard(ws)
+        _client_tabs.pop(ws, None)
 
 
-def _broadcast_json(obj: dict):
+def _broadcast_json(obj: dict, tab_id: str | None = None):
     if _clients:
-        _schedule(_send_to_clients(text=json.dumps(obj)))
+        _schedule(_send_to_clients(text=json.dumps(obj), tab_id=tab_id))
 
 
 def _broadcast_frame(arr: np.ndarray, rid: int, is_full: bool, tab_id: str = "default"):
@@ -974,25 +1034,32 @@ def _broadcast_frame(arr: np.ndarray, rid: int, is_full: bool, tab_id: str = "de
     if not ok:
         return
     payload = struct.pack(">IB", rid, 1 if is_full else 0) + buf.tobytes()
-    _schedule(_send_to_clients(data=payload))
+    _schedule(_send_to_clients(data=payload, tab_id=tab_id))
 
 
 def _sync_sources(tab_id: str = "default"):
     """把指定标签页的文档当前像素状态同步给渲染循环。"""
     ws = _get_ws(tab_id)
-    if loop is not None:
-        loop.set_source(PREVIEW, ws.doc.active_preview, tab_id=tab_id)
-        loop.set_source(FULL, ws.doc.active_full, tab_id=tab_id)
-
-
-def _on_frame(arr, rid, is_full, tab_id="default"):
-    _broadcast_frame(arr, rid, is_full, tab_id)
     with _state_lock:
-        save_path = _pending_saves.pop(rid, None)
-    if save_path is not None and is_full:
+        prev_src = ws.doc.active_preview
+        full_src = ws.doc.active_full
+    if loop is not None:
+        loop.set_source(PREVIEW, prev_src, tab_id=tab_id)
+        loop.set_source(FULL, full_src, tab_id=tab_id)
+
+
+def _on_frame(arr, rid, is_full, tab_id="default", save_id: int | None = None):
+    if save_id is None:
+        _broadcast_frame(arr, rid, is_full, tab_id)
+        return
+    save_path = None
+    if is_full:
+        with _state_lock:
+            save_path = _pending_saves.pop(save_id, None)
+    if save_path is not None:
         ok, err = _write_image(arr, save_path)
-        _broadcast_json({"type": "saved", "rid": rid, "path": save_path,
-                         "ok": ok, "error": err})
+        _broadcast_json({"type": "saved", "rid": rid, "save_id": save_id,
+                         "path": save_path, "ok": ok, "error": err}, tab_id=tab_id)
 
 
 def _on_busy(busy: bool):
@@ -1250,7 +1317,8 @@ def api_render(req: RenderReq, _=Depends(_auth), tab_id: str = Depends(_tab_id))
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"渲染失败：{exc}")
-    ok, buf = _encode_image(out, ext, req.quality)
+    quality = max(1, min(100, int(req.quality or 95)))
+    ok, buf = _encode_image(out, ext, quality)
     if not ok:
         raise HTTPException(status_code=500, detail="图像编码失败")
     media = {".png": "image/png", ".jpg": "image/jpeg",
@@ -1273,7 +1341,7 @@ def api_save(req: SaveReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
     with _state_lock:
         _pending_saves[save_id] = path
     loop.submit(params, FULL, urgent=True, client_rid=save_id, tab_id=tab_id,
-                lut=lut, lut_strength=lut_str)
+                lut=lut, lut_strength=lut_str, save_id=save_id)
     with _state_lock:
         saved = save_id not in _pending_saves
     return {"rid": save_id, "saved": saved, "path": path}
@@ -1436,8 +1504,10 @@ def api_auto(req: dict, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
     mode = str(req.get("mode") or "rule")
     ws = _get_ws(tab_id)
     cur_doc = _require_doc(ws)
+    with _state_lock:
+        src = np.array(cur_doc.active_full, copy=True)
     if mode == "rule":
-        d = auto.suggest_rule(cur_doc.source)
+        d = auto.suggest_rule(src)
         return {"adjustments": d or {}, "note": "", "model": "rule"}
     config = _ai_config_from(req.get("config"))
     saved_cfg = ai_providers.load_config()
@@ -1447,19 +1517,27 @@ def api_auto(req: dict, _=Depends(_auth), tab_id: str = Depends(_tab_id)):
         strength = float(raw_strength)
     except (TypeError, ValueError):
         strength = auto.AI_DEFAULT_STRENGTH
+    if not math.isfinite(strength):
+        strength = auto.AI_DEFAULT_STRENGTH
     strength = max(0.0, min(1.0, strength))
     try:
         if auto.suggest_ai is not auto._ORIG_SUGGEST_AI:
             d, note, model = auto.suggest_ai(
-                cur_doc.source, config, intent=intent, strength=strength)
+                src, config, intent=intent, strength=strength)
             return {"adjustments": d or {}, "mask_ops": [], "note": note, "model": model, "thinking": ""}
         existing_masks = req.get("existing_masks") if isinstance(req.get("existing_masks"), list) else None
         allow_masks = False if ws.media_type == "video" else bool(req.get("allow_masks", True))
         thinking_effort = str(req.get("thinking_effort") or "").strip() or None
         raw_budget = req.get("thinking_budget")
-        thinking_budget = int(raw_budget) if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool) else None
+        thinking_budget = (
+            int(raw_budget)
+            if isinstance(raw_budget, (int, float))
+            and not isinstance(raw_budget, bool)
+            and math.isfinite(float(raw_budget))
+            else None
+        )
         res = auto.suggest_ai_rich(
-            cur_doc.source, config, intent=intent, strength=strength,
+            src, config, intent=intent, strength=strength,
             existing_masks=existing_masks, allow_masks=allow_masks,
             thinking_effort=thinking_effort, thinking_budget=thinking_budget,
         )
@@ -1553,7 +1631,7 @@ def api_ai_masks_resolve(req: AiMaskResolveReq, _=Depends(_auth), tab_id: str = 
     if ws.media_type == "video":
         return {"mask_ops": []}
     with _state_lock:
-        src = np.array(ws.doc.source, copy=True) if ws.doc.source is not None else None
+        src = np.array(ws.doc.active_full, copy=True) if ws.doc.active_full is not None else None
     sanitized = auto.sanitize_ai_masks(req.masks, float(req.strength))
     resolved = auto.resolve_ai_mask_ops(src, sanitized)
     return {"mask_ops": resolved}
@@ -1595,7 +1673,7 @@ def api_mask_ai(req: AiMaskReq, _=Depends(_auth), tab_id: str = Depends(_tab_id)
         raise HTTPException(status_code=400, detail="视频编辑时蒙版不可用")
     cur_doc = _require_doc(ws)
     with _state_lock:
-        src = np.array(cur_doc.source, copy=True)
+        src = np.array(cur_doc.active_full, copy=True)
     try:
         return segment.segment_local(src, req.target)
     except ValueError as exc:
@@ -2214,12 +2292,16 @@ def api_video_export_download(job_id: str, _=Depends(_auth)):
 
 # ------------------------------------------------------------ WebSocket
 @app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket, token: str = Query(default="")):
-    if _token and not secrets.compare_digest(token or "", _token):
+async def ws_endpoint(ws: WebSocket, token: str = Query(default=""),
+                      tab_id: str = Query(default="")):
+    if _token and not _token_matches(token, _token):
         await ws.close(code=4401)
         return
     await ws.accept()
     _clients.add(ws)
+    init_tab = (tab_id or "").strip() or None
+    if init_tab:
+        _client_tabs[ws] = init_tab
     try:
         while True:
             msg = await ws.receive_text()
@@ -2227,7 +2309,12 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(default="")):
                 data = json.loads(msg)
             except ValueError:
                 continue
-            if data.get("type") != "render":
+            mtype = data.get("type")
+            if mtype == "subscribe":
+                sub_tab = str(data.get("tab_id") or "default").strip() or "default"
+                _client_tabs[ws] = sub_tab
+                continue
+            if mtype != "render":
                 continue
             kind = data.get("kind") or PREVIEW
             if kind not in (PREVIEW, FULL):
@@ -2240,18 +2327,20 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(default="")):
                 edge = int(data.get("edge") or 0)
             except (TypeError, ValueError):
                 edge = 0
-            tab_id = str(data.get("tab_id") or "default").strip() or "default"
-            wsp = _get_ws(tab_id)
+            req_tab_id = str(data.get("tab_id") or "default").strip() or "default"
+            _client_tabs[ws] = req_tab_id
+            wsp = _get_ws(req_tab_id)
             params = adjustments_from_dict(data.get("adjustments"))
             if wsp.media_type == "video":
                 params.masks = []
             lut, lut_str = wsp.active_lut()
             loop.submit(params, kind, client_rid=rid, edge=edge,
-                        tab_id=tab_id, lut=lut, lut_strength=lut_str)
+                        tab_id=req_tab_id, lut=lut, lut_strength=lut_str)
     except WebSocketDisconnect:
         pass
     finally:
         _clients.discard(ws)
+        _client_tabs.pop(ws, None)
 
 
 # ------------------------------------------------------------ 静态托管（打包后 Electron 直接加载本服务）

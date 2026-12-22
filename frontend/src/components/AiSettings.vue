@@ -5,7 +5,7 @@
  *  - 点击进入接口配置页：预制常用接口（只需填写 API Key）+ 自定义接口 +
  *    「填写 URL」「选择接口格式」「填写 API Key」「拉取/选择模型」「模型设置」五块完整流程。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NInput, NInputNumber, NModal, NSelect, NSlider, NSwitch } from 'naive-ui'
 import { useEditor, saveAiConfig, refreshLocalAI, initAiConfig } from '@/stores/editor'
 import { isEn, t, tx } from '@/lib/i18n'
@@ -217,6 +217,8 @@ watch(() => store.aiSettingsOpen, async (open) => {
   }
 })
 
+onBeforeUnmount(() => stopPoll())
+
 // ---- 分组列表与默认模型选择 ----
 const llmProviders = computed(() =>
   draft.value.providers.filter((p) => p.kind !== 'image'),
@@ -378,16 +380,18 @@ async function onTestAndFetch(): Promise<void> {
   testMessage.value = tx('正在测试连接并拉取模型列表…', 'Testing connection & fetching models…')
   try {
     const r = await testAiProvider(p)
+    if (editingProvider.value !== p) return
     p.availableModels = r.models
     testOk.value = true
     testMessage.value = r.models.length
       ? tx(`连接成功，拉取到 ${r.models.length} 个模型，可在下方勾选`, `Connected: ${r.models.length} models fetched`)
       : tx('连接成功，但接口未返回模型列表，可直接勾选推荐模型或手动输入', 'Connected, no models returned; pick recommended or add manually')
   } catch (err) {
+    if (editingProvider.value !== p) return
     testOk.value = false
     testMessage.value = err instanceof Error ? err.message : String(err)
   } finally {
-    testing.value = false
+    if (editingProvider.value === p) testing.value = false
   }
 }
 

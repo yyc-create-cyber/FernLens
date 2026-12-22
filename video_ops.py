@@ -14,7 +14,6 @@ import itertools
 import os
 import shutil
 import subprocess
-import tempfile
 import uuid
 
 import cv2
@@ -69,11 +68,15 @@ def parse_cube_lut(text: str, name: str = "Custom LUT") -> Lut3D:
             parts = line.split()
             if len(parts) >= 2:
                 size_3d = int(parts[1])
+                if size_3d < 2 or size_3d > 129:
+                    raise ValueError(f"LUT_3D_SIZE 超出支持范围 (2..129)：{size_3d}")
             continue
         if upper.startswith("LUT_1D_SIZE"):
             parts = line.split()
             if len(parts) >= 2:
                 size_1d = int(parts[1])
+                if size_1d < 2 or size_1d > 65536:
+                    raise ValueError(f"LUT_1D_SIZE 超出支持范围 (2..65536)：{size_1d}")
             continue
         if upper.startswith("DOMAIN_MIN"):
             parts = line.split()
@@ -94,9 +97,14 @@ def parse_cube_lut(text: str, name: str = "Custom LUT") -> Lut3D:
         parts = line.split()
         if len(parts) >= 3:
             try:
-                rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
+                r, g, b = float(parts[0]), float(parts[1]), float(parts[2])
+                if np.isfinite(r) and np.isfinite(g) and np.isfinite(b):
+                    rows.append((r, g, b))
             except ValueError:
                 continue
+
+    if not (np.all(np.isfinite(domain_min)) and np.all(np.isfinite(domain_max))):
+        raise ValueError(".cube LUT 域范围包含无效数值")
 
     if size_3d > 1:
         expected = size_3d ** 3
@@ -107,8 +115,9 @@ def parse_cube_lut(text: str, name: str = "Custom LUT") -> Lut3D:
         table = np.ascontiguousarray(
             arr.reshape(size_3d, size_3d, size_3d, 3).transpose(2, 1, 0, 3)
         )
+        lut_name = title if title and title != "Custom LUT" else (name or title)
         return Lut3D(
-            name=name or title,
+            name=lut_name,
             size=size_3d,
             table=np.clip(table, 0.0, 1.0),
             domain_min=domain_min,
@@ -128,8 +137,9 @@ def parse_cube_lut(text: str, name: str = "Custom LUT") -> Lut3D:
         b_map = np.interp(grid, src_x, arr[:, 2]).astype(np.float32)
         rr, gg, bb = np.meshgrid(r_map, g_map, b_map, indexing="ij")
         table = np.ascontiguousarray(np.stack([rr, gg, bb], axis=-1))
+        lut_name = title if title and title != "Custom LUT" else (name or title)
         return Lut3D(
-            name=name or title,
+            name=lut_name,
             size=n,
             table=table,
             domain_min=domain_min,
@@ -217,8 +227,9 @@ def export_adjustments_to_cube(
         rgb8 = apply_lut3d_rgb8(rgb8, extra_lut, lut_strength)
     out = rgb8.reshape(-1, 3).astype(np.float32) / 255.0
 
+    safe_title = str(title or "FernLens Grade").replace("\r", " ").replace("\n", " ").replace('"', "'")
     lines = [
-        f'TITLE "{title}"',
+        f'TITLE "{safe_title}"',
         f"LUT_3D_SIZE {n}",
         "DOMAIN_MIN 0.0 0.0 0.0",
         "DOMAIN_MAX 1.0 1.0 1.0",
@@ -487,6 +498,11 @@ def trim_video_clip(
     # OpenCV 回退（帧精确截切）
     cap = cv2.VideoCapture(asset.path)
     if not cap.isOpened():
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
         raise ValueError(f"无法打开源视频：{asset.name}")
     f0 = int(np.clip(round(s * asset.fps), 0, max(0, asset.frame_count - 1)))
     f1 = int(np.clip(round(e * asset.fps), f0 + 1, max(f0 + 1, asset.frame_count)))
@@ -494,6 +510,11 @@ def trim_video_clip(
     writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), asset.fps, (tw, th))
     if not writer.isOpened():
         cap.release()
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
         raise RuntimeError("无法创建视频写入器")
     written = 0
     try:
@@ -504,6 +525,15 @@ def trim_video_clip(
                 break
             writer.write(_fit_frame(frame, tw, th))
             written += 1
+    except Exception:
+        writer.release()
+        cap.release()
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise
     finally:
         cap.release()
         writer.release()
@@ -516,13 +546,42 @@ def trim_video_clip(
     return probe_video(out_path, new_id, name=label, temp_file=True)
 
 
+def _iter_resampled_frames(cap, f0: int, f1: int, src_fps: float, dst_fps: float):
+    """读取 [f0, f1) 帧，当源/目标帧率不同时按时间轴最近邻重采样，避免变速。"""
+    cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+    count = max(0, f1 - f0)
+    if count == 0:
+        return
+    if src_fps <= 0 or dst_fps <= 0 or abs(src_fps - dst_fps) < 0.01:
+        for _ in range(count):
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+            yield frame
+        return
+    duration = count / src_fps
+    out_n = max(1, int(round(duration * dst_fps)))
+    cur_idx = -1
+    cur_frame = None
+    for k in range(out_n):
+        target_idx = min(count - 1, int(round((k / dst_fps) * src_fps)))
+        while cur_idx < target_idx:
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                return
+            cur_frame = frame
+            cur_idx += 1
+        if cur_frame is not None:
+            yield cur_frame
+
+
 def merge_video_clips(
     assets: list[VideoAsset],
     out_dir: str,
     new_id: int,
     new_name: str = "",
 ) -> tuple[VideoAsset, np.ndarray]:
-    """将多段视频按顺序合并为一段（各自遵守其截切起止范围，自动适配分辨率）。"""
+    """将多段视频按顺序合并为一段（各自遵守其截切起止范围，自动适配分辨率与帧率）。"""
     if len(assets) < 2:
         raise ValueError("至少需要选择 2 段视频进行合并")
 
@@ -542,19 +601,24 @@ def merge_video_clips(
         for clip in assets:
             cap = cv2.VideoCapture(clip.path)
             if not cap.isOpened():
-                continue
+                raise ValueError(f"无法打开视频片段：{clip.name}")
             try:
-                f0 = int(np.clip(round(clip.trim_start * clip.fps), 0, max(0, clip.frame_count - 1)))
-                f1 = int(np.clip(round(clip.trim_end * clip.fps), f0 + 1, max(f0 + 1, clip.frame_count)))
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
-                for _ in range(f0, f1):
-                    ret, frame = cap.read()
-                    if not ret or frame is None:
-                        break
+                src_fps = float(clip.fps or fps)
+                f0 = int(np.clip(round(clip.trim_start * src_fps), 0, max(0, clip.frame_count - 1)))
+                f1 = int(np.clip(round(clip.trim_end * src_fps), f0 + 1, max(f0 + 1, clip.frame_count)))
+                for frame in _iter_resampled_frames(cap, f0, f1, src_fps, fps):
                     writer.write(_fit_frame(frame, tw, th))
                     total_written += 1
             finally:
                 cap.release()
+    except Exception:
+        writer.release()
+        try:
+            if os.path.exists(raw_path):
+                os.remove(raw_path)
+        except OSError:
+            pass
+        raise
     finally:
         writer.release()
 
@@ -601,34 +665,32 @@ def export_graded_video(
     use_lut = lut is not None and lut_strength > 0.0
 
     # 预计算总帧数用于进度条
-    ranges: list[tuple[VideoAsset, int, int]] = []
+    ranges: list[tuple[VideoAsset, int, int, float]] = []
     total_frames = 0
     for clip in assets:
-        f0 = int(np.clip(round(clip.trim_start * clip.fps), 0, max(0, clip.frame_count - 1)))
-        f1 = int(np.clip(round(clip.trim_end * clip.fps), f0 + 1, max(f0 + 1, clip.frame_count)))
-        ranges.append((clip, f0, f1))
-        total_frames += max(1, f1 - f0)
+        src_fps = float(clip.fps or fps)
+        f0 = int(np.clip(round(clip.trim_start * src_fps), 0, max(0, clip.frame_count - 1)))
+        f1 = int(np.clip(round(clip.trim_end * src_fps), f0 + 1, max(f0 + 1, clip.frame_count)))
+        ranges.append((clip, f0, f1, src_fps))
+        est_dur = max(1, f1 - f0) / max(src_fps, 1e-3)
+        total_frames += max(1, int(round(est_dur * fps)))
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    raw_tmp = out_path + ".raw.mp4"
+    raw_tmp = f"{out_path}.{uuid.uuid4().hex[:8]}.raw.mp4"
     writer = cv2.VideoWriter(raw_tmp, cv2.VideoWriter_fourcc(*"mp4v"), fps, (tw, th))
     if not writer.isOpened():
         raise RuntimeError(f"无法创建导出视频：{out_path}")
 
     done = 0
     try:
-        for clip, f0, f1 in ranges:
+        for clip, f0, f1, src_fps in ranges:
             cap = cv2.VideoCapture(clip.path)
             if not cap.isOpened():
-                continue
+                raise ValueError(f"无法打开视频片段：{clip.name}")
             try:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
-                for _ in range(f0, f1):
+                for bgr in _iter_resampled_frames(cap, f0, f1, src_fps, fps):
                     if should_cancel is not None and should_cancel():
                         raise core.CancelledError("导出已取消")
-                    ret, bgr = cap.read()
-                    if not ret or bgr is None:
-                        break
                     bgr = _fit_frame(bgr, tw, th)
                     if need_grade or use_lut:
                         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)

@@ -506,7 +506,7 @@ def _build_messages(
             '- "masks": 局部蒙版指令数组（最多 3 个；全局能解决的不要滥用蒙版，'
             "当用户要求局部处理，或画面明显需要分离天空/主体/人物/背景/光晕/暗角时使用）：\n"
             '  * 新建语义像素蒙版: {"action":"add","kind":"ai","ai_target":"subject"|"person"|"background"|"sky"|"depth_near"|"depth_far","name":"名称","invert":false,"feather":0,"adj":{局部参数}}\n'
-            '  * 新建线性渐变: {"action":"add","kind":"linear","name":"名称","x1":0..1,"y1":0..1,"x2":0..1,"y2":0..1,"feather":35,"adj":{局部参数}}（起点权重1→终点权重0）\n'
+            '  * 新建线性渐变: {"action":"add","kind":"linear","name":"名称","x1":0..1,"y1":0..1,"x2":0..1,"y2":0..1,"feather":35,"adj":{局部参数}}（起点权重0→终点权重1）\n'
             '  * 新建径向光晕/暗角: {"action":"add","kind":"radial","name":"名称","cx":0..1,"cy":0..1,"radius":0.1..0.8,"aspect":0.5..2,"angle":0,"invert":false,"feather":45,"adj":{局部参数}}\n'
             '  * 新建多边形: {"action":"add","kind":"polygon","name":"名称","points":[[x,y],...],"feather":30,"adj":{局部参数}}\n'
             '  * 修改或删除已有蒙版: {"action":"update","index":0,"feather":25,"enabled":true,"adj":{...}} 或 {"action":"delete","index":0}\n'
@@ -785,16 +785,25 @@ def match_reference_color(src_rgb8: np.ndarray, ref_rgb8: np.ndarray,
     ref_lab = cv2.cvtColor(ref_s, cv2.COLOR_RGB2LAB).astype(np.float32)
 
     # 1. 白平衡（中间调 Lab a/b 均值差 -> temperature / tint）
-    def _mid_ab(lab, lum):
+    def _weighted_mean(vals: np.ndarray, w: np.ndarray | None) -> float:
+        if vals.size == 0:
+            return 0.0
+        if w is None or w.size != vals.size:
+            return float(vals.mean())
+        wsum = float(w.sum())
+        return float((vals * w).sum() / wsum) if wsum > 1e-6 else float(vals.mean())
+
+    def _mid_ab(lab, lum, weights=None):
         mask = (lum > 0.12) & (lum < 0.85)
         if int(mask.sum()) < 50:
             mask = np.ones_like(lum, dtype=bool)
-        a_mean = float(lab[..., 1][mask].mean()) - 128.0
-        b_mean = float(lab[..., 2][mask].mean()) - 128.0
+        wm = weights[mask] if weights is not None else None
+        a_mean = _weighted_mean(lab[..., 1][mask], wm) - 128.0
+        b_mean = _weighted_mean(lab[..., 2][mask], wm) - 128.0
         return a_mean, b_mean
 
-    sa, sb = _mid_ab(src_lab, src_lum)
-    ra, rb = _mid_ab(ref_lab, ref_lum)
+    sa, sb = _mid_ab(src_lab, src_lum, src_weights)
+    ra, rb = _mid_ab(ref_lab, ref_lum, None)
     wb_damp = 0.72 if src_weights is not None else 0.85
     raw_temp = _clamp((rb - sb) * 2.1 * wb_damp, -55.0, 55.0)
     raw_tint = _clamp((ra - sa) * 1.8 * wb_damp, -40.0, 40.0)
@@ -802,7 +811,22 @@ def match_reference_color(src_rgb8: np.ndarray, ref_rgb8: np.ndarray,
     # 2. 曝光 / 对比度 / 黑白场（sRGB 亮度分位数）
     src_y = (0.2126 * src_srgb[..., 0] + 0.7152 * src_srgb[..., 1] + 0.0722 * src_srgb[..., 2]).ravel()
     ref_y = (0.2126 * ref_srgb[..., 0] + 0.7152 * ref_srgb[..., 1] + 0.0722 * ref_srgb[..., 2]).ravel()
-    sp05, sp25, sp50, sp75, sp95 = [float(v) for v in np.percentile(src_y, [5, 25, 50, 75, 95])]
+
+    def _weighted_percentiles(vals: np.ndarray, qs: list[float], w: np.ndarray | None) -> list[float]:
+        if w is None or w.size != vals.size:
+            return [float(v) for v in np.percentile(vals, qs)]
+        order = np.argsort(vals)
+        v_sorted = vals[order]
+        w_sorted = np.maximum(w[order], 0.0)
+        cdf = np.cumsum(w_sorted)
+        total = float(cdf[-1]) if cdf.size else 0.0
+        if total <= 1e-6:
+            return [float(v) for v in np.percentile(vals, qs)]
+        cdf = cdf / total
+        return [float(np.interp(q / 100.0, cdf, v_sorted)) for q in qs]
+
+    src_w_flat = src_weights.ravel() if src_weights is not None else None
+    sp05, sp25, sp50, sp75, sp95 = _weighted_percentiles(src_y, [5, 25, 50, 75, 95], src_w_flat)
     rp05, rp25, rp50, rp75, rp95 = [float(v) for v in np.percentile(ref_y, [5, 25, 50, 75, 95])]
 
     raw_exp = _clamp(math.log2(max(rp50, 0.04) / max(sp50, 0.04)) * 0.45, -1.1, 1.1)
@@ -813,7 +837,8 @@ def match_reference_color(src_rgb8: np.ndarray, ref_rgb8: np.ndarray,
     raw_whites = _clamp((rp95 - sp95) * 110.0, -35.0, 35.0)
 
     # 3. 饱和度（Lab 色度均值比）
-    src_chroma = float(np.hypot(src_lab[..., 1] - 128.0, src_lab[..., 2] - 128.0).mean())
+    src_chroma_map = np.hypot(src_lab[..., 1] - 128.0, src_lab[..., 2] - 128.0)
+    src_chroma = _weighted_mean(src_chroma_map.ravel(), src_w_flat)
     ref_chroma = float(np.hypot(ref_lab[..., 1] - 128.0, ref_lab[..., 2] - 128.0).mean())
     sat_ratio = (ref_chroma - src_chroma) / max(src_chroma, 8.0)
     raw_sat = _clamp(sat_ratio * 65.0 * (0.75 if protect_subject else 1.0), -45.0, 45.0)
@@ -824,8 +849,9 @@ def match_reference_color(src_rgb8: np.ndarray, ref_rgb8: np.ndarray,
         rm = (ref_y >= z_lo) & (ref_y < z_hi)
         if int(sm.sum()) < 30 or int(rm.sum()) < 30:
             return {"hue": 0.0, "saturation": 0.0, "luminance": 0.0}
-        da = float((ref_lab[..., 1].ravel()[rm].mean() - 128.0) - (src_lab[..., 1].ravel()[sm].mean() - 128.0))
-        db = float((ref_lab[..., 2].ravel()[rm].mean() - 128.0) - (src_lab[..., 2].ravel()[sm].mean() - 128.0))
+        sw = src_w_flat[sm] if src_w_flat is not None else None
+        da = float((ref_lab[..., 1].ravel()[rm].mean() - 128.0) - (_weighted_mean(src_lab[..., 1].ravel()[sm], sw) - 128.0))
+        db = float((ref_lab[..., 2].ravel()[rm].mean() - 128.0) - (_weighted_mean(src_lab[..., 2].ravel()[sm], sw) - 128.0))
         # 扣除已被全局白平衡吸收的偏色
         da -= (ra - sa) * 0.55
         db -= (rb - sb) * 0.55
@@ -833,16 +859,15 @@ def match_reference_color(src_rgb8: np.ndarray, ref_rgb8: np.ndarray,
         if mag < 1.8:
             return {"hue": 0.0, "saturation": 0.0, "luminance": 0.0}
         # Lab (a=红绿, b=黄蓝) 映射到色轮角度 (0°红, 60°黄, 120°绿, 180°青, 240°蓝, 300°品红)
-        # 校正 Lab b*(90°黄)->HSV 60°黄, -90°蓝->240°蓝 的近似映射
+        # Lab 0=红(0°), 90=黄(60°), 180=绿(120°), 270=蓝(240°)
         ang = math.degrees(math.atan2(db, da))
         hue = ang if ang >= 0 else ang + 360.0
-        # Lab 0=红(0°), 90=黄(60°), 180=绿(120°), 270=蓝(240°)
         if hue <= 90:
             hue = hue * (60.0 / 90.0)
         elif hue <= 180:
-            hue = 60.0 + (hue - 90.0) * (120.0 / 90.0)
+            hue = 60.0 + (hue - 90.0) * (60.0 / 90.0)
         elif hue <= 270:
-            hue = 180.0 + (hue - 180.0) * (60.0 / 90.0)
+            hue = 120.0 + (hue - 180.0) * (120.0 / 90.0)
         else:
             hue = 240.0 + (hue - 270.0) * (120.0 / 90.0)
         sat = _clamp(mag * sat_scale, 0.0, 38.0)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import sys
@@ -166,7 +167,7 @@ def _parse_num(
         n = float(val)
     except (TypeError, ValueError):
         return None
-    if n != n:  # NaN
+    if not math.isfinite(n):  # NaN / Inf
         return None
     if as_int:
         v = int(n)
@@ -240,9 +241,9 @@ def _clamp_strength(val: Any) -> float:
         n = float(val)
     except (TypeError, ValueError):
         return DEFAULT_STRENGTH
-    if not (n == n):  # NaN
+    if not math.isfinite(n):  # NaN / Inf
         return DEFAULT_STRENGTH
-    return round(max(0.2, min(1.0, n)), 4)
+    return round(max(0.0, min(1.0, n)), 4)
 
 
 def normalize_provider(raw: Any, fallback_idx: int = 1) -> dict | None:
@@ -325,10 +326,18 @@ def _write_json_atomic(path: str, data: dict) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.{uuid.uuid4().hex[:6]}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_config_file(path: str | None = None) -> dict:
@@ -438,7 +447,7 @@ def resolve_endpoint(
                 return _provider_to_endpoint(p, p["models"][0])
     elif role == "image" and not ref_pid:
         for p in file_cfg["providers"]:
-            if p.get("kind") == KIND_IMAGE and _provider_ready(p) and p["models"]:
+            if p.get("kind", KIND_BOTH) in (KIND_IMAGE, KIND_BOTH) and _provider_ready(p) and p["models"]:
                 return _provider_to_endpoint(p, p["models"][0])
     return None
 
@@ -1028,7 +1037,11 @@ def chat_completion_detailed(
         else normalize_thinking_effort(s.get("thinking_effort"))
     )
     raw_budget = thinking_budget if thinking_budget is not None else s.get("thinking_budget")
-    eff_budget = max(0, min(65536, int(raw_budget))) if raw_budget is not None else None
+    eff_budget = (
+        max(0, min(65536, int(raw_budget)))
+        if raw_budget is not None and not isinstance(raw_budget, bool) and math.isfinite(float(raw_budget))
+        else None
+    )
 
     # 深度思考时适当放宽超时下限，避免长推理被过早中断
     if eff_thinking in ("high", "max") and eff_timeout < 150:
@@ -1074,6 +1087,9 @@ def _download_image_url(url: str, timeout: int = 120) -> tuple[bytes, str]:
     if parsed:
         mime, b64 = parsed
         return base64.b64decode(b64), mime
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"不支持的图像 URL 协议：{scheme or '(空)'}")
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         ctype = resp.headers.get("Content-Type", "image/png").split(";")[0].strip() or "image/png"
         return resp.read(), ctype

@@ -28,7 +28,6 @@ function themeName(item: ThemeMeta): string {
           <Icon name="close" :size="12" />
         </button>
       </header>
-      <p class="prefs-sub">{{ t('prefs.subtitle') }}</p>
 
       <div class="prefs-section">
         <div class="block-title">{{ t('prefs.themeLabel') }}</div>
@@ -57,12 +56,9 @@ function themeName(item: ThemeMeta): string {
                 </div>
               </div>
             </div>
-            <div class="theme-meta">
-              <div class="theme-name">
-                <span>{{ themeName(item) }}</span>
-                <Icon v-if="themeId === item.id" name="check" :size="13" class="theme-check" />
-              </div>
-              <div class="theme-desc">{{ t(`prefs.theme.${item.id}.desc` as any) }}</div>
+            <div class="theme-name">
+              <span>{{ themeName(item) }}</span>
+              <Icon v-if="themeId === item.id" name="check" :size="13" class="theme-check" />
             </div>
           </button>
         </div>

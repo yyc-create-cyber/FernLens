@@ -14,10 +14,9 @@ import { useEditor, imagePicked, pickDofFocusAt, setStampSourcePt, stampBrushRad
          constrainCropRect, setLinearMaskAngle, activeMaskShape,
          maskOverlayVisible,
          confirmPolygonMask, cancelPolygonDrawing, undoPolygonPoint, clearPolygonPoints,
-         setViewEdge, requestDetail, setShowHistogramOverlay } from '@/stores/editor'
+         setViewEdge, requestDetail } from '@/stores/editor'
 import Icon from '@/components/Icon'
-import Histogram from '@/components/Histogram.vue'
-import { t, tx } from '@/lib/i18n'
+import { t } from '@/lib/i18n'
 import { getCanvasPalette, isDarkTheme, themeId } from '@/lib/theme'
 import type { MaskShape, MaskState } from '@/api/types'
 
@@ -1667,22 +1666,6 @@ const cursorClass = computed(() => {
       @contextmenu.prevent
     />
 
-    <div v-if="store.showHistogramOverlay" class="hist-overlay" role="region" :aria-label="tx('直方图', 'Histogram')">
-      <div class="hist-overlay-head">
-        <span class="hist-overlay-title">{{ tx('直方图', 'Histogram') }}</span>
-        <button
-          type="button"
-          class="hist-overlay-close"
-          :aria-label="tx('关闭直方图', 'Hide Histogram')"
-          :title="tx('关闭直方图', 'Hide Histogram')"
-          @click="setShowHistogramOverlay(false)"
-        >
-          <Icon name="close" :size="11" />
-        </button>
-      </div>
-      <Histogram :hist="store.histogram" />
-    </div>
-
     <div v-if="store.loaded && store.editMode === 'mask' && store.polyDrawing" class="poly-bar">
       <span class="poly-count">{{ t('mask.polyStatus', { n: activePolyPoints }) }}</span>
       <button type="button" class="mini" :disabled="activePolyPoints === 0" @click="undoPolygonPoint()">{{ t('mask.polyUndo') }}</button>
@@ -1698,20 +1681,12 @@ const cursorClass = computed(() => {
     </div>
 
     <div v-if="!store.loaded" class="viewport-hint">
-      <div class="hint-mark">
-        <Icon name="image" :size="26" :stroke="1.35" />
-      </div>
       <p class="hint-title">FernLens</p>
       <p class="hint-sub">{{ t('app.dropTitle') }}</p>
       <button type="button" class="btn solid hint-open" @click="emit('open')">
         <Icon name="open" :size="14" />
         <span>{{ t('app.pickBtn') }}</span>
       </button>
-      <div class="hint-keys">
-        <span><b class="kbd">Ctrl</b><b class="kbd">O</b> {{ t('app.open') }}</span>
-        <span><b class="kbd">\</b> {{ t('app.compareHold') }}</span>
-        <span><b class="kbd">0</b> {{ t('app.zoomFit') }}</span>
-      </div>
     </div>
   </div>
 </template>
@@ -1736,50 +1711,6 @@ const cursorClass = computed(() => {
 .cursor-cross > canvas { cursor: crosshair; }
 .cursor-mode > canvas { cursor: crosshair; }
 .cursor-stamp > canvas { cursor: none; }
-
-/* 图片上方持续显示的直方图浮层 */
-.hist-overlay {
-  position: absolute;
-  top: 12px;
-  right: 14px;
-  width: 236px;
-  padding: 6px 8px 8px;
-  border-radius: var(--r-2);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  z-index: 6;
-  user-select: none;
-}
-.hist-overlay-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 5px;
-}
-.hist-overlay-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-}
-.hist-overlay-close {
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--r-1);
-  background: transparent;
-  color: var(--ink-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
-}
-.hist-overlay-close:hover {
-  background: var(--bg-hover);
-  color: var(--ink-primary);
-}
 
 /* 右下角缩放条 */
 .zoom-bar {
@@ -1840,25 +1771,13 @@ const cursorClass = computed(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 6px;
   color: var(--ink-muted);
   user-select: none;
   pointer-events: none;
-  animation: fade-in 0.18s var(--ease);
+  animation: fade-in 0.16s var(--ease);
 }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
-.hint-mark {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  height: 52px;
-  margin-bottom: 10px;
-  border-radius: var(--r-3);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  color: var(--ink-secondary);
-}
 .hint-title {
   margin: 0;
   font-size: 18px;
@@ -1867,23 +1786,14 @@ const cursorClass = computed(() => {
   color: var(--ink-primary);
 }
 .hint-sub {
-  margin: 2px 0 0;
+  margin: 0;
   font-size: 13px;
   color: var(--ink-secondary);
 }
 .hint-open {
   pointer-events: auto;
-  margin-top: 14px;
+  margin-top: 10px;
   height: 32px;
   padding: 0 14px;
 }
-.hint-keys {
-  display: flex;
-  gap: 16px;
-  margin-top: 18px;
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-.hint-keys span { display: inline-flex; align-items: center; gap: 5px; }
-.hint-keys .kbd { font-weight: 500; }
 </style>

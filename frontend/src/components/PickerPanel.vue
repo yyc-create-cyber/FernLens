@@ -104,10 +104,6 @@ const hint = computed(() => {
                     @release="notifyCommitted" />
       </div>
     </div>
-
-    <p v-if="pickers.length" class="tip">
-      {{ tx('单击色块选中，Delete 删除选中取色点。纯黑与纯白区域不参与取色修饰。', 'Click swatch to select, Delete to remove. Pure black & pure white areas are excluded.') }}
-    </p>
   </div>
 </template>
 
@@ -119,28 +115,28 @@ const hint = computed(() => {
   justify-content: center;
   gap: 5px;
   height: 28px;
-  border: 0;
+  border: 1px solid var(--border-subtle);
   border-radius: var(--r-1);
-  background: var(--surface-1);
-  color: var(--text-2);
-  font-size: 11.5px;
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
   cursor: pointer;
-  transition: background 0.14s var(--ease), color 0.14s var(--ease);
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
 }
-.pick-btn:hover { background: var(--surface-2); color: var(--text); }
+.pick-btn:hover { background: var(--bg-hover); border-color: var(--border-default); color: var(--ink-primary); }
 .pick-btn.armed {
   background: var(--accent-soft);
   color: var(--accent-text);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
+  border-color: var(--accent-line);
 }
-.hint { font-size: 10.5px; color: var(--accent-text); }
+.hint { font-size: 11px; color: var(--accent-text); }
 .warn-banner {
   padding: 6px 9px;
   border-radius: var(--r-1);
-  background: rgba(245, 158, 11, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.42);
-  color: var(--warn);
-  font-size: 11px;
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-ink);
+  color: var(--status-warn-ink);
+  font-size: 11.5px;
   line-height: 1.45;
 }
 .presets {
@@ -151,48 +147,46 @@ const hint = computed(() => {
 .dot {
   width: 100%;
   aspect-ratio: 1;
-  border: 0;
+  border: 1px solid var(--border-default);
   border-radius: 50%;
   cursor: pointer;
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  transition: transform 0.14s var(--ease), box-shadow 0.14s var(--ease);
+  transition: transform 0.14s var(--ease), border-color 0.14s var(--ease);
 }
 .dot:hover {
-  transform: scale(1.14);
-  box-shadow: inset 0 0 0 1px var(--line-3), 0 3px 10px rgba(0, 0, 0, 0.28);
+  transform: scale(1.1);
+  border-color: var(--ink-primary);
 }
 .empty {
   padding: 10px 12px;
   border-radius: var(--r-2);
-  background: var(--surface-1);
-  font-size: 11px;
-  line-height: 1.65;
-  color: var(--text-3);
+  background: var(--bg-surface-subtle);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-muted);
 }
 .row {
   border-radius: var(--r-2);
-  background: var(--surface-1);
-  box-shadow: inset 0 0 0 1px var(--line);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
   padding: 7px 9px;
   cursor: pointer;
-  transition: background 0.14s var(--ease), box-shadow 0.14s var(--ease);
+  transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease);
 }
-.row:hover { background: var(--surface-hover); }
+.row:hover { background: var(--bg-hover); }
 .row.selected {
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
+  border-color: var(--accent-line);
 }
 .row-head { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
 .swatch {
   width: 18px;
   height: 18px;
-  border-radius: 5px;
-  box-shadow: inset 0 0 0 1px var(--line-2);
+  border-radius: var(--r-1);
+  border: 1px solid var(--border-default);
   flex: none;
 }
 .info { display: flex; align-items: baseline; gap: 8px; flex: 1; min-width: 0; }
-.info .num { font-size: 11px; color: var(--text-2); }
-.info .range { font-size: 10px; color: var(--text-3); }
+.info .num { font-size: 11.5px; color: var(--ink-secondary); }
+.info .range { font-size: 11px; color: var(--ink-muted); }
 .row-sliders { display: flex; flex-direction: column; }
-.tip { margin: 2px 0 0; font-size: 10.5px; color: var(--text-3); }
 </style>

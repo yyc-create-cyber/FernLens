@@ -4,7 +4,7 @@
  *  回退后再调整会从该步开新分支（丢弃其后的步骤，与 LR 一致）。 */
 import { nextTick, ref, watch } from 'vue'
 import Icon from '@/components/Icon'
-import { t, tx } from '@/lib/i18n'
+import { t } from '@/lib/i18n'
 import {
   useEditor, jumpToHistory, undoHistory, redoHistory, clearHistory,
 } from '@/stores/editor'
@@ -73,10 +73,6 @@ watch(() => store.currentImageId, () => { void scrollToCurrent() })
         <span class="time">{{ hhmmss(h.at) }}</span>
       </button>
     </div>
-
-    <p class="tip">
-      {{ tx('点任意一步可整体回到该状态；回退后再调整会从该步继续。', 'Click any step to revert all adjustments; further edits branch from there.') }}
-    </p>
   </div>
 </template>
 

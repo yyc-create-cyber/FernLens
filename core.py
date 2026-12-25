@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -1201,64 +1202,225 @@ def _gamma_encode(x: np.ndarray) -> np.ndarray:
     return out
 
 
+def _guided_filter_gray(guide: np.ndarray, src: np.ndarray, radius: int, eps: float) -> np.ndarray:
+    """快速 O(N) 灰阶引导滤波（He et al.）：严格贴合引导图边缘，无跨边渗色或光晕。"""
+    r = max(1, int(radius))
+    k = (2 * r + 1, 2 * r + 1)
+    I = np.ascontiguousarray(guide, dtype=np.float32)
+    P = np.ascontiguousarray(src, dtype=np.float32)
+    mean_I = cv2.boxFilter(I, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    mean_P = cv2.boxFilter(P, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    corr_I = cv2.boxFilter(I * I, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    var_I = np.maximum(corr_I - mean_I * mean_I, np.float32(0.0))
+    if P.ndim == 3:
+        mean_I3 = mean_I[..., None]
+        corr_IP = cv2.boxFilter(I[..., None] * P, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+        cov_IP = corr_IP - mean_I3 * mean_P
+        a = cov_IP / (var_I[..., None] + np.float32(eps))
+        b = mean_P - a * mean_I3
+        mean_a = cv2.boxFilter(a, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+        mean_b = cv2.boxFilter(b, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+        return mean_a * I[..., None] + mean_b
+    corr_IP = cv2.boxFilter(I * P, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    cov_IP = corr_IP - mean_I * mean_P
+    a = cov_IP / (var_I + np.float32(eps))
+    b = mean_P - a * mean_I
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    return mean_a * I + mean_b
+
+
+def _guided_filter_rgb(guide_rgb: np.ndarray, src: np.ndarray, radius: int, eps: float,
+                       subsample: int = 1) -> np.ndarray:
+    """三通道 RGB 快速引导滤波（He & Sun）：区分等亮度异色边缘（如红衣/绿叶），避免深度串边。"""
+    h, w = src.shape[:2]
+    r = max(1, int(radius))
+    g_full = np.ascontiguousarray(guide_rgb, dtype=np.float32)
+    p_full = np.ascontiguousarray(src, dtype=np.float32)
+
+    sub = max(1, int(subsample))
+    if sub > 1 and min(h, w) >= sub * 16:
+        sh, sw = max(8, h // sub), max(8, w // sub)
+        I = cv2.resize(g_full, (sw, sh), interpolation=cv2.INTER_AREA)
+        P = cv2.resize(p_full, (sw, sh), interpolation=cv2.INTER_AREA)
+        r_s = max(1, int(round(r / float(sub))))
+    else:
+        I, P, r_s, sub = g_full, p_full, r, 1
+
+    k = (2 * r_s + 1, 2 * r_s + 1)
+    bt = cv2.BORDER_REFLECT_101
+    R, G, B = I[..., 0], I[..., 1], I[..., 2]
+
+    mR = cv2.boxFilter(R, cv2.CV_32F, k, borderType=bt)
+    mG = cv2.boxFilter(G, cv2.CV_32F, k, borderType=bt)
+    mB = cv2.boxFilter(B, cv2.CV_32F, k, borderType=bt)
+    mP = cv2.boxFilter(P, cv2.CV_32F, k, borderType=bt)
+
+    e = np.float32(eps)
+    vRR = cv2.boxFilter(R * R, cv2.CV_32F, k, borderType=bt) - mR * mR + e
+    vRG = cv2.boxFilter(R * G, cv2.CV_32F, k, borderType=bt) - mR * mG
+    vRB = cv2.boxFilter(R * B, cv2.CV_32F, k, borderType=bt) - mR * mB
+    vGG = cv2.boxFilter(G * G, cv2.CV_32F, k, borderType=bt) - mG * mG + e
+    vGB = cv2.boxFilter(G * B, cv2.CV_32F, k, borderType=bt) - mG * mB
+    vBB = cv2.boxFilter(B * B, cv2.CV_32F, k, borderType=bt) - mB * mB + e
+
+    cR = cv2.boxFilter(R * P, cv2.CV_32F, k, borderType=bt) - mR * mP
+    cG = cv2.boxFilter(G * P, cv2.CV_32F, k, borderType=bt) - mG * mP
+    cB = cv2.boxFilter(B * P, cv2.CV_32F, k, borderType=bt) - mB * mP
+
+    iRR = vGG * vBB - vGB * vGB
+    iRG = vGB * vRB - vRG * vBB
+    iRB = vRG * vGB - vGG * vRB
+    iGG = vRR * vBB - vRB * vRB
+    iGB = vRG * vRB - vRR * vGB
+    iBB = vRR * vGG - vRG * vRG
+    det = vRR * iRR + vRG * iRG + vRB * iRB
+    inv_det = np.float32(1.0) / np.maximum(det, np.float32(1e-12))
+
+    aR = (iRR * cR + iRG * cG + iRB * cB) * inv_det
+    aG = (iRG * cR + iGG * cG + iGB * cB) * inv_det
+    aB = (iRB * cR + iGB * cG + iBB * cB) * inv_det
+    b = mP - aR * mR - aG * mG - aB * mB
+
+    maR = cv2.boxFilter(aR, cv2.CV_32F, k, borderType=bt)
+    maG = cv2.boxFilter(aG, cv2.CV_32F, k, borderType=bt)
+    maB = cv2.boxFilter(aB, cv2.CV_32F, k, borderType=bt)
+    mb = cv2.boxFilter(b, cv2.CV_32F, k, borderType=bt)
+
+    if sub > 1:
+        maR = cv2.resize(maR, (w, h), interpolation=cv2.INTER_LINEAR)
+        maG = cv2.resize(maG, (w, h), interpolation=cv2.INTER_LINEAR)
+        maB = cv2.resize(maB, (w, h), interpolation=cv2.INTER_LINEAR)
+        mb = cv2.resize(mb, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    return maR * g_full[..., 0] + maG * g_full[..., 1] + maB * g_full[..., 2] + mb
+
+
+_IMMERKAER_K = np.array(
+    [[1.0, -2.0, 1.0],
+     [-2.0, 4.0, -2.0],
+     [1.0, -2.0, 1.0]],
+    dtype=np.float32,
+)
+
+
+def _estimate_noise_sigma(y_gamma: np.ndarray) -> float:
+    """Immerkaer 3x3 拉普拉斯 MAD 噪声标准差估计（对阶跃边缘免疫，返回感知域 sigma）。"""
+    h, w = y_gamma.shape[:2]
+    if h < 6 or w < 6:
+        return 0.0
+    resp = cv2.filter2D(y_gamma, cv2.CV_32F, _IMMERKAER_K, borderType=cv2.BORDER_REFLECT_101)
+    # 去掉 1px 边界，避免镜像边界拉低中位数
+    core_r = np.abs(resp[1:-1, 1:-1])
+    med = float(np.median(core_r))
+    # ||K||_2 = sqrt(36) = 6; 高斯分布 median(|N(0,1)|) = 0.67448975
+    return med / 4.0469385
+
+
 def _denoise_sigmas(amount: float) -> tuple:
-    """降噪强度 -> (sigma_space, sigma_y, sigma_c)，均在感知域。
-
-    亮度与色度分开：色度可重滤（色彩噪点不构成纹理感），
-    亮度必须轻滤（纹理/细节都在亮度通道，重滤即“肉”）。
-
-    亮度改成「两遍轻滤」而不是「一遍重滤」：同样能压噪声（噪声在平坦区
-    逐遍指数衰减），但中低对比的纹理每遍都低于 sigma_color 而被保住，
-    实测比单遍大 sigma 的纹理相关度高 0.06~0.10（见 apply_denoise）。
-    """
+    """降噪强度 -> (sigma_space, sigma_y, sigma_c)，均在感知域。"""
     a = float(np.clip(amount / 100.0, 0.0, 1.0))
-    return 2.0 + 3.0 * a, 0.02 + 0.035 * a, 0.06 + 0.24 * a
+    return 1.8 + 2.8 * a, 0.022 + 0.048 * a, 0.05 + 0.26 * a
+
+
+def _denoise_chroma_ycc(y_guide: np.ndarray, cr: np.ndarray, cb: np.ndarray, amount: float) -> tuple:
+    """中值去彩点 + 联合 (Y, Cr, Cb) 双边色度降噪：消大块紫绿彩噪且严格阻断等亮度色彩串边。"""
+    a = float(np.clip(amount / 100.0, 0.0, 1.0))
+    if a <= 0.0:
+        return cr, cb
+    # 1. 轻度平滑引导亮度，防止亮度高频噪点干扰联合权重
+    y_g = cv2.GaussianBlur(y_guide, (0, 0), 0.6, borderType=cv2.BORDER_REFLECT_101)
+    # 2. 中值预清离散彩色热噪点（同时完美保持尖锐物体色彩边缘，不产生拖尾）
+    k_med = 5 if a >= 0.40 else 3
+    cr_m = cv2.medianBlur(np.ascontiguousarray(cr, dtype=np.float32), k_med)
+    cb_m = cv2.medianBlur(np.ascontiguousarray(cb, dtype=np.float32), k_med)
+    # 3. 联合 (Y, Cr, Cb) 双边滤波：同时受亮度边与等亮度色相边门控，彻底消除红/灰等交界渗色
+    sig_s = 1.8 + 3.0 * a
+    sig_c = 0.038 + 0.085 * a
+    pack = cv2.merge([y_g * np.float32(1.15), cr_m, cb_m])
+    filt = cv2.bilateralFilter(pack, 0, sig_c, sig_s)
+    if a > 0.45:
+        filt2 = cv2.bilateralFilter(filt, 0, sig_c * 0.85, sig_s * 1.1)
+        w2 = np.float32(min(1.0, (a - 0.45) / 0.45))
+        filt = filt * (np.float32(1.0) - w2) + filt2 * w2
+
+    blend = np.float32(min(1.0, a * 1.25))
+    cr_out = np.clip(cr * (np.float32(1.0) - blend) + filt[..., 1] * blend, 0.0, 1.0)
+    cb_out = np.clip(cb * (np.float32(1.0) - blend) + filt[..., 2] * blend, 0.0, 1.0)
+    return cr_out, cb_out
 
 
 def apply_denoise(img: np.ndarray, amount: float,
                   noise_ref: float | None = None,
                   include_chroma: bool = True) -> np.ndarray:
-    """降噪：感知域双边滤波 + 亮度细节回注。
+    """多尺度保边降噪：噪声自适应自引导粗滤波 + 单通道双边精滤 + 梯度纹理保护。
 
-    - include_chroma=True（默认，兼容独立调用）：同时滤亮度与色度；
-    - include_chroma=False（流水线「降噪」滑块）：仅滤亮度（黑白噪点），保留色度由
+    全程平移不变，分块多线程与单线程逐位一致无接缝。
+    - include_chroma=True（默认，兼容独立调用）：同时滤亮度与色度（亮度引导）；
+    - include_chroma=False（流水线「降噪」滑块）：仅滤亮度（黑白噪点），色度由
       apply_denoise_color 独立控制。
     """
     if amount == 0:
         return img
     a = float(np.clip(amount / 100.0, 0.0, 1.0))
-    sigma_space, sigma_y, sigma_c = _denoise_sigmas(amount)
+    sigma_space, sigma_y_user, _ = _denoise_sigmas(amount)
+
     x = _gamma_encode(img)
     ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
-    y_src = ycc[..., 0]
-    y_den = y_src
-    sy3 = sigma_y * 1.7320508
-    for _ in range(3):
-        y_den = cv2.bilateralFilter(cv2.merge([y_den, y_den, y_den]),
-                                    0, sy3, sigma_space)[..., 0]
-    c_den = cv2.bilateralFilter(ycc, 0, sigma_c, sigma_space) if include_chroma else ycc
+    y_src = np.ascontiguousarray(ycc[..., 0], dtype=np.float32)
 
+    # 1. 自适应噪声水平估计（分块时由 GlobalStats 提供一致的全图基线）
+    sigma_hat = float(noise_ref) if noise_ref is not None else _estimate_noise_sigma(y_src)
+    if sigma_hat > 1e-5:
+        sigma_adapt = float(np.clip(sigma_hat * (1.15 + 1.45 * a), 0.014, 0.14))
+        sigma_y = max(sigma_y_user, 0.55 * sigma_y_user + 0.65 * sigma_adapt)
+    else:
+        sigma_y = sigma_y_user
+
+    # 2. 预平滑 Sobel 梯度（消除独立像素噪声，准确捕获相干边缘与精细纹理）
+    y_pre = cv2.GaussianBlur(y_src, (0, 0), 0.9, borderType=cv2.BORDER_REFLECT_101)
+    gx = cv2.Sobel(y_pre, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REFLECT_101)
+    gy = cv2.Sobel(y_pre, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REFLECT_101)
+    grad = np.hypot(gx, gy) * np.float32(0.25)
+
+    # 3. 粗尺度 O(N) 平移不变保边自引导滤波：消除低频噪斑且不跨强边缘
+    if a > 0.2:
+        r_coarse = max(4, int(round(3.5 + 5.5 * a)))
+        eps_coarse = float(sigma_y * sigma_y * 1.35)
+        y_coarse = _guided_filter_gray(y_src, y_src, r_coarse, eps_coarse)
+        edge_gate = np.float32(1.0) - smoothstep(
+            np.float32(sigma_y * 0.9), np.float32(sigma_y * 2.6), grad,
+        )
+        tc = max(0.0, min(1.0, (a - 0.2) / 0.65))
+        w_c = np.float32(0.62 * (tc * tc * (3.0 - 2.0 * tc)))
+        y_work = np.clip(y_src + (y_coarse - y_src) * edge_gate * w_c, 0.0, 1.0)
+    else:
+        y_work = y_src
+
+    # 4. 细尺度两遍递进单通道双边滤波（直接 CV_32FC1，性能提升约 3 倍）
+    y_den = cv2.bilateralFilter(y_work, 0, sigma_y * 0.85, sigma_space * 0.75)
+    y_den = cv2.bilateralFilter(y_den, 0, sigma_y * 1.05, sigma_space)
+
+    # 5. 相干纹理与边缘微细节回注 + 暗部自适应保护（暗部噪点重，少回注；亮部纹理保锐）
     detail = y_src - y_den
-    gain = np.float32(1.0 - 0.9 * a)
-    struct = cv2.GaussianBlur(detail, (0, 0), 3.0)
-    np.abs(struct, out=struct)
-    if noise_ref is not None:
-        med = float(noise_ref)
+    sigma_eff = max(sigma_hat, 0.008)
+    t_lo = np.float32(max(0.012, 1.35 * sigma_eff))
+    t_hi = np.float32(max(0.045, 3.8 * sigma_eff))
+    struct = smoothstep(t_lo, t_hi, grad)
+    shadow_att = np.float32(0.65) + np.float32(0.35) * smoothstep(
+        np.float32(0.05), np.float32(0.40), y_den,
+    )
+    base_gain = np.float32(max(0.0, 0.16 * (1.0 - a)))
+    max_gain = np.float32(max(float(base_gain), 0.44 * (1.0 - 0.52 * a)))
+    k = base_gain + (max_gain - base_gain) * struct * shadow_att
+    y_out = np.clip(y_den + detail * k, 0.0, 1.0)
+
+    if include_chroma:
+        cr_out, cb_out = _denoise_chroma_ycc(y_out, ycc[..., 1], ycc[..., 2], amount)
     else:
-        med = float(np.median(struct[::4, ::4]))
-    if med > 1e-7:
-        t0, t1 = np.float32(1.2 * med), np.float32(4.2 * med)
-        struct -= t0
-        struct *= np.float32(1.0 / (t1 - t0))
-        np.clip(struct, 0.0, 1.0, out=struct)
-        struct *= np.float32(3.0) - struct * np.float32(2.0)
-        kmax = max(0.35, float(gain))
-        struct *= np.float32(kmax - float(gain))
-        struct += gain
-    else:
-        struct = None
-    y_out = y_den + detail * (struct if struct is not None else gain)
-    out = cv2.merge([y_out, c_den[..., 1], c_den[..., 2]])
+        cr_out, cb_out = ycc[..., 1], ycc[..., 2]
+
+    out = cv2.merge([y_out, cr_out, cb_out])
     return to_linear(cv2.cvtColor(out, cv2.COLOR_YCrCb2RGB))
 
 
@@ -1271,16 +1433,13 @@ def apply_denoise_luma(img: np.ndarray, amount: float,
 
 
 def apply_denoise_color(img: np.ndarray, amount: float) -> np.ndarray:
-    """降噪-杂色（彩色噪点）：仅对 Cr/Cb 色度通道做双边滤波，严格保持亮度细节清晰。"""
+    """降噪-杂色（彩色噪点）：多尺度亮度引导色度滤波，消除彩噪色斑且严格不渗色。"""
     if amount == 0:
         return img
-    a = float(np.clip(amount / 100.0, 0.0, 1.0))
-    sigma_space = 2.2 + 4.0 * a
-    sigma_c = 0.05 + 0.28 * a
     x = _gamma_encode(img)
     ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
-    c_den = cv2.bilateralFilter(ycc, 0, sigma_c, sigma_space)
-    out = cv2.merge([ycc[..., 0], c_den[..., 1], c_den[..., 2]])
+    cr_out, cb_out = _denoise_chroma_ycc(ycc[..., 0], ycc[..., 1], ycc[..., 2], amount)
+    out = cv2.merge([ycc[..., 0], cr_out, cb_out])
     return to_linear(cv2.cvtColor(out, cv2.COLOR_YCrCb2RGB))
 
 
@@ -1442,24 +1601,33 @@ class GlobalStats:
 
 
 def _noise_reference(lin: np.ndarray, amount: float) -> float | None:
-    """整幅图的噪声基线（降噪细节掩膜阈值用）：在缩略图上跑同一套前两步。"""
+    """整幅图的原生分辨率噪声基线（Immerkaer MAD）：在中心与四角原生块上取中位数，
+    避免下采样平均掉高频噪声，同时保证分块渲染无接缝。"""
     h, w = lin.shape[:2]
-    s = max(1.0, max(h, w) / 384.0)
-    if s > 1.5:
-        small = cv2.resize(lin, (max(8, int(w / s)), max(8, int(h / s))),
-                           interpolation=cv2.INTER_AREA)
-    else:
-        small = lin
-    sigma_space, sigma_y, _ = _denoise_sigmas(amount)
-    y = cv2.cvtColor(_gamma_encode(np.clip(small, 0.0, 1.0)),
-                     cv2.COLOR_RGB2YCrCb)[..., 0]
-    yd = y
-    sy3 = sigma_y * 1.7320508
-    for _ in range(3):
-        yd = cv2.bilateralFilter(cv2.merge([yd, yd, yd]), 0, sy3, sigma_space)[..., 0]
-    struct = cv2.GaussianBlur(y - yd, (0, 0), 3.0)
-    np.abs(struct, out=struct)
-    return float(np.median(struct)) if struct.size > 16 else None
+    if h < 8 or w < 8:
+        return None
+    patch = 128
+    if h <= patch * 2 and w <= patch * 2:
+        y = cv2.cvtColor(_gamma_encode(np.clip(lin, 0.0, 1.0)),
+                         cv2.COLOR_RGB2YCrCb)[..., 0]
+        return _estimate_noise_sigma(y)
+    # 中心 + 四象限共 5 个原生分辨率采样块，兼顾精度与速度（<1ms）
+    coords = [
+        (h // 2 - patch // 2, w // 2 - patch // 2),
+        (h // 4 - patch // 2, w // 4 - patch // 2),
+        (h // 4 - patch // 2, (3 * w) // 4 - patch // 2),
+        ((3 * h) // 4 - patch // 2, w // 4 - patch // 2),
+        ((3 * h) // 4 - patch // 2, (3 * w) // 4 - patch // 2),
+    ]
+    vals = []
+    for y0, x0 in coords:
+        y0 = max(0, min(h - patch, y0))
+        x0 = max(0, min(w - patch, x0))
+        sub = lin[y0:y0 + patch, x0:x0 + patch]
+        y = cv2.cvtColor(_gamma_encode(np.clip(sub, 0.0, 1.0)),
+                         cv2.COLOR_RGB2YCrCb)[..., 0]
+        vals.append(_estimate_noise_sigma(y))
+    return float(np.median(vals)) if vals else None
 
 
 # ======================================================================
@@ -1886,12 +2054,21 @@ def mask_halo(params, h: int, w: int) -> int:
     if eff["dehaze"]:
         sigma = max(1.0, min(h, w) / 240.0)
         halo = max(halo, int(4.0 * sigma) + 1)
+    dn_halo = 0
     if eff["denoise"]:
-        # 亮度跑三遍双边：边界影响半径按三遍叠加（≈1.5σ×3）计，否则分块会出接缝
-        halo = max(halo, int(_denoise_sigmas(eff["denoise"])[0] * 6.0) + 8)
+        # 粗尺度自引导（2*r_coarse）+ 两遍单通道双边滤波（≈2.8σ）
+        al = float(np.clip(eff["denoise"] / 100.0, 0.0, 1.0))
+        sig_s = _denoise_sigmas(eff["denoise"])[0]
+        r_coarse = max(4, int(round(3.5 + 5.5 * al))) if al > 0.2 else 0
+        dn_halo += 2 * r_coarse + int(math.ceil(sig_s * 3.0)) + 8
     if eff["denoise_color"]:
+        # 中值预清 + 1~2 遍联合双边滤波；若与亮度降噪串联则邻域半径叠加
         ac = float(np.clip(eff["denoise_color"] / 100.0, 0.0, 1.0))
-        halo = max(halo, int((2.2 + 4.0 * ac) * 3.0) + 8)
+        sig_sc = 1.8 + 3.0 * ac
+        passes_c = 3.5 if ac > 0.45 else 1.8
+        dn_halo += int(math.ceil(sig_sc * passes_c)) + 6
+    if dn_halo:
+        halo = max(halo, dn_halo)
     return halo
 
 
@@ -2030,6 +2207,52 @@ def stamp_brush(img: np.ndarray, src_start, points, radius_norm: float,
 # ======================================================================
 
 
+def _bokeh_disk_kernel(radius: float, rim_boost: float = 0.14) -> np.ndarray:
+    """构建抗锯齿光学圆形光圈散景核（PSF），大半径附带轻微球差亮边质感。"""
+    r = max(0.8, float(radius))
+    half = max(1, int(math.ceil(r + 0.5)))
+    ax = np.arange(-half, half + 1, dtype=np.float32)
+    xx, yy = np.meshgrid(ax, ax)
+    dist = np.hypot(xx, yy)
+    # 亚像素抗锯齿圆盘覆盖
+    k = np.clip(np.float32(r + 0.5) - dist, 0.0, 1.0)
+    if r >= 3.0 and rim_boost > 0.0:
+        rim = smoothstep(np.float32(r * 0.62), np.float32(r * 0.96), dist)
+        k = k * (np.float32(1.0) + np.float32(rim_boost) * rim)
+    s = float(k.sum())
+    if s > 1e-6:
+        k /= np.float32(s)
+    else:
+        k[half, half] = np.float32(1.0)
+    return k
+
+
+def _bokeh_convolve(img: np.ndarray, radius: float, rim_boost: float = 0.14) -> np.ndarray:
+    """自适应多分辨率光学圆斑散景卷积（支持 3/4 通道 float32）。"""
+    h, w = img.shape[:2]
+    r = float(radius)
+    if r < 1.25:
+        sig = max(0.35, r * 0.55)
+        return cv2.GaussianBlur(img, (0, 0), sigmaX=sig, sigmaY=sig,
+                                borderType=cv2.BORDER_REPLICATE)
+    if r > 13.0 and h >= 96 and w >= 96:
+        scale = 3
+    elif r > 4.2 and h >= 48 and w >= 48:
+        scale = 2
+    else:
+        scale = 1
+
+    if scale > 1:
+        dh, dw = max(16, h // scale), max(16, w // scale)
+        small = cv2.resize(img, (dw, dh), interpolation=cv2.INTER_AREA)
+        ker = _bokeh_disk_kernel(r / float(scale), rim_boost=rim_boost)
+        blurred = cv2.filter2D(small, cv2.CV_32F, ker, borderType=cv2.BORDER_REPLICATE)
+        return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    ker = _bokeh_disk_kernel(r, rim_boost=rim_boost)
+    return cv2.filter2D(img, cv2.CV_32F, ker, borderType=cv2.BORDER_REPLICATE)
+
+
 def apply_depth_of_field(
     rgb8: np.ndarray,
     depth01: np.ndarray,
@@ -2038,7 +2261,12 @@ def apply_depth_of_field(
     dof_range: float = 20.0,
     bokeh_highlight: float = 25.0,
 ) -> np.ndarray:
-    """基于深度图模拟真实光学大光圈景深虚化（线性光空间 + 预乘防渗边金字塔）。
+    """基于深度图模拟真实光学大光圈景深虚化：
+    1. RGB 亮度引导滤波贴边细化深度图，消除主体轮廓发虚与锯齿；
+    2. 平滑弥散圆（CoC）过渡 + 前景/合焦/背景分离建模；
+    3. 线性光空间真实圆盘光圈核（Optical Disk PSF）分层卷积，严格防背景渗边光晕，
+       同时支持近前景焦外自然半透明遮挡合焦主体；
+    4. 保持色相的高光散景光斑绽放与胶片肩部压缩。
 
     - focus: 对焦平面深度 0..1（1=最近前景，0=最远背景）
     - aperture: 虚化强度/光圈 0..100（0 为原图不变）
@@ -2058,76 +2286,119 @@ def apply_depth_of_field(
         d = cv2.resize(d, (w, h), interpolation=cv2.INTER_LINEAR)
     d = np.clip(d, 0.0, 1.0)
 
+    # 1. 三通道 RGB 快速引导深度细化（He & Sun：系数降采样计算 + 全分辨率 RGB 贴边）
+    short = float(min(h, w))
+    guide_rgb = rgb8.astype(np.float32) * np.float32(1.0 / 255.0)
+    gf_r = max(3, min(18, int(round(short / 95.0))))
+    long_edge = max(h, w)
+    gf_sub = 4 if long_edge >= 2400 else (2 if long_edge >= 640 else 1)
+    d = np.clip(_guided_filter_rgb(guide_rgb, d, gf_r, 8e-4, subsample=gf_sub), 0.0, 1.0)
+
+    # 2. 符号化弥散圆 CoC（区分背景 d < focus 与前景 d > focus，C1 平滑景深起落）
     focus_c = np.float32(np.clip(focus, 0.0, 1.0))
-    half_zone = np.float32(np.clip(dof_range, 0.0, 80.0) / 200.0)
-    delta = np.abs(d - focus_c)
-    excess = np.maximum(np.float32(0.0), delta - half_zone)
-    denom = np.float32(max(0.10, 1.0 - float(half_zone)))
-    coc = np.clip(excess / denom, 0.0, 1.0)
-    coc = np.power(coc, np.float32(1.12)).astype(np.float32)
+    half_zone = float(np.clip(dof_range, 0.0, 80.0)) / 200.0
+    signed = d - focus_c
+    abs_delta = np.abs(signed)
+    ramp = smoothstep(
+        np.float32(half_zone * 0.72),
+        np.float32(half_zone * 1.18 + 0.035),
+        abs_delta,
+    )
+    excess = np.maximum(np.float32(0.0), abs_delta - np.float32(half_zone * 0.85))
+    denom = np.float32(max(0.12, 1.0 - half_zone * 0.85))
+    coc = np.clip((excess / denom) * ramp, 0.0, 1.0)
+    coc = np.power(coc, np.float32(1.06)).astype(np.float32)
     if float(coc.max()) <= 1e-4:
         return np.ascontiguousarray(rgb8)
 
-    short = float(min(h, w))
-    max_sigma = max(0.8, min(56.0, (ap / 100.0) * 0.036 * short))
+    coc_bg = np.where(signed < np.float32(0.0), coc, np.float32(0.0))
+    coc_fg = np.where(signed > np.float32(0.0), coc, np.float32(0.0))
 
+    max_radius = max(1.5, min(52.0, (ap / 100.0) * 0.052 * short))
+
+    # 3. 线性光高光散景增强（使点光源在圆斑卷积下形成饱满圆形光斑）
     lin = rgb8_to_linear(rgb8)
-    hl_str = float(np.clip(bokeh_highlight, 0.0, 100.0)) / 100.0 * 1.8
+    hl_str = float(np.clip(bokeh_highlight, 0.0, 100.0)) / 100.0 * 2.2
     if hl_str > 1e-4:
         lum = luminance(lin)
-        hl = smoothstep(np.float32(0.55), np.float32(0.95), lum) * coc * np.float32(hl_str)
+        hl = smoothstep(np.float32(0.50), np.float32(0.92), lum) * coc * np.float32(hl_str)
         lin_src = lin * (np.float32(1.0) + hl[..., None])
     else:
         lin_src = lin
 
-    # 预乘焦外遮罩，防止锐利前景颜色渗透到焦外散景形成暗边光晕
-    oob = smoothstep(np.float32(0.015), np.float32(0.14), coc)
-    src4 = np.empty((h, w, 4), dtype=np.float32)
-    src4[..., :3] = lin_src * oob[..., None]
-    src4[..., 3] = oob
+    rim_boost = 0.08 + 0.16 * (float(np.clip(bokeh_highlight, 0.0, 100.0)) / 100.0)
 
-    levels = 5
-    idx_f = coc * np.float32(levels)
+    # 4. 背景与合焦面分层合成（6 层圆斑卷积 + 深度门控预乘，杜绝锐利主体向背景渗边）
+    bg_levels = 6
+    idx_bg = coc_bg * np.float32(bg_levels)
     out_lin = np.zeros_like(lin)
+    w_accum = np.zeros((h, w), dtype=np.float32)
 
-    # k = 0: 清晰合焦平面
-    w0 = np.maximum(np.float32(0.0), np.float32(1.0) - idx_f)
+    w0 = np.maximum(np.float32(0.0), np.float32(1.0) - idx_bg)
     if np.any(w0 > 1e-4):
         out_lin += lin * w0[..., None]
+        w_accum += w0
 
-    for k in range(1, levels + 1):
-        wk = np.maximum(np.float32(0.0), np.float32(1.0) - np.abs(idx_f - np.float32(k)))
+    src4 = np.empty((h, w, 4), dtype=np.float32)
+    for k in range(1, bg_levels + 1):
+        wk = np.maximum(np.float32(0.0), np.float32(1.0) - np.abs(idx_bg - np.float32(k)))
         if not np.any(wk > 1e-4):
             continue
-        sig = max_sigma * ((k / float(levels)) ** 1.35)
+        ck = k / float(bg_levels)
+        rk = max_radius * (ck ** 1.18)
         if k == 1:
-            # 焦平面边缘柔顺过渡：低半径不掩码，避免 0..0.15 coc 出现台阶
-            lk = cv2.GaussianBlur(lin_src, (0, 0), sigmaX=sig, sigmaY=sig,
-                                  borderType=cv2.BORDER_REPLICATE)
+            # 焦平面近邻背景柔和过渡：排除更近前景，防近景污染焦外边缘
+            bg_gate = smoothstep(np.float32(0.004), np.float32(0.06), coc_bg)
         else:
-            if sig > 9.0 and h >= 64 and w >= 64:
-                dh, dw = max(16, h // 2), max(16, w // 2)
-                small = cv2.resize(src4, (dw, dh), interpolation=cv2.INTER_AREA)
-                b_small = cv2.GaussianBlur(small, (0, 0), sigmaX=sig * 0.5, sigmaY=sig * 0.5,
-                                           borderType=cv2.BORDER_REPLICATE)
-                b4 = cv2.resize(b_small, (w, h), interpolation=cv2.INTER_LINEAR)
-            else:
-                b4 = cv2.GaussianBlur(src4, (0, 0), sigmaX=sig, sigmaY=sig,
-                                      borderType=cv2.BORDER_REPLICATE)
-            alpha = b4[..., 3:4]
-            safe_a = np.maximum(alpha, np.float32(1e-3))
-            cover = np.clip(alpha * np.float32(10.0), 0.0, 1.0)
-            lk = cover * (b4[..., :3] / safe_a) + (np.float32(1.0) - cover) * lin
-        out_lin += lk * wk[..., None]
+            # 严格只允许处于当前及更远景深层的背景像素参与卷积，彻底消除主体暗边/亮边光晕
+            lo_g = max(0.008, ck - 0.26)
+            hi_g = max(lo_g + 0.04, ck - 0.04)
+            bg_gate = smoothstep(np.float32(lo_g), np.float32(hi_g), coc_bg)
 
+        src4[..., :3] = lin_src * bg_gate[..., None]
+        src4[..., 3] = bg_gate
+        b4 = _bokeh_convolve(src4, rk, rim_boost=rim_boost)
+        alpha = b4[..., 3:4]
+        safe_a = np.maximum(alpha, np.float32(1e-4))
+        cover = np.clip(alpha * np.float32(12.0), 0.0, 1.0)
+        lk = cover * (b4[..., :3] / safe_a) + (np.float32(1.0) - cover) * lin
+        out_lin += lk * wk[..., None]
+        w_accum += wk
+
+    out_lin /= np.maximum(w_accum, np.float32(1e-4))[..., None]
+
+    # 5. 近前景焦外由远及近累积分层合成（消除前景内部锐像残留，同时柔边半透明遮挡后方主体）
+    if float(coc_fg.max()) > 0.025:
+        fg_cuts = (0.18, 0.40, 0.68, 1.00)
+        prev_cut = 0.02
+        for cj in fg_cuts:
+            fg_mask = smoothstep(np.float32(prev_cut), np.float32(cj), coc_fg)
+            prev_cut = cj * 0.62
+            if float(fg_mask.max()) < 1e-3:
+                continue
+            rj = max_radius * (cj ** 1.12) * 1.12
+            src4[..., :3] = lin_src * fg_mask[..., None]
+            src4[..., 3] = fg_mask
+            f4 = _bokeh_convolve(src4, rj, rim_boost=rim_boost * 0.8)
+            fa = np.clip(f4[..., 3:4], 0.0, 1.0)
+            fg_rgb = f4[..., :3] / np.maximum(f4[..., 3:4], np.float32(1e-4))
+            # 前景内部完全替换为对应半径散景，边界处以卷积 alpha 自然半透明遮挡后方画面
+            fg_opacity = np.clip(fa * np.float32(1.08), 0.0, 1.0)
+            out_lin = out_lin * (np.float32(1.0) - fg_opacity) + fg_rgb * fg_opacity
+
+    # 6. 保色相胶片高光肩部压缩（避免高光散景光斑因逐通道截断而偏黄/发灰）
     if hl_str > 1e-4:
-        # 高光柔和压缩肩部，保住散景光斑色彩与圆润感
-        over = np.maximum(np.float32(0.0), out_lin - np.float32(0.92))
-        out_lin = np.where(
-            out_lin > np.float32(0.92),
-            np.float32(0.92) + over / (np.float32(1.0) + over * np.float32(6.0)),
-            out_lin,
+        lum_out = luminance(out_lin)
+        knee = np.float32(0.90)
+        over = np.maximum(np.float32(0.0), lum_out - knee)
+        comp_lum = knee + over / (np.float32(1.0) + over * np.float32(5.5))
+        scale_l = np.where(
+            lum_out > knee,
+            comp_lum / np.maximum(lum_out, np.float32(1e-5)),
+            np.float32(1.0),
         )
+        out_lin = out_lin * scale_l[..., None]
+
     return linear_to_rgb8(np.clip(out_lin, 0.0, 1.0))
 
 

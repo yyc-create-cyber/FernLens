@@ -28,20 +28,13 @@ watch(() => store.loaded, ensureStampActive)
 
 <template>
   <div class="stamp-panel">
-    <div class="step-card" :class="{ ready: !isPicking }">
-      <div class="step-badge">{{ isPicking ? '1' : '2' }}</div>
-      <div class="step-body">
-        <div class="step-title">
-          {{ isPicking
-            ? tx('步骤 1：选取取样点', 'Step 1: Pick Sample Point')
-            : tx('步骤 2：开始涂抹覆盖', 'Step 2: Clone & Paint') }}
-        </div>
-        <div class="step-desc">
-          {{ isPicking
-            ? tx('先调整下方笔刷大小，然后在照片上单击选取取样位置。', 'Adjust brush size below, then single-click the photo to set the sample origin.')
-            : tx('再次单击或拖拽画面，即从取样点位置开始覆盖；可随时点击下方按钮重选样点。', 'Click or drag anywhere on the photo to clone from the sample point.') }}
-        </div>
-      </div>
+    <div class="status-strip" :class="{ ready: !isPicking }">
+      <span class="status-dot" />
+      <span class="status-text">
+        {{ isPicking
+          ? tx('点击画面选取取样点', 'Click photo to pick sample point')
+          : tx('就绪，可拖拽涂抹', 'Ready to clone & paint') }}
+      </span>
     </div>
 
     <div class="sliders">
@@ -77,7 +70,6 @@ watch(() => store.loaded, ensureStampActive)
 
     <div class="opt-row">
       <span class="opt-label">{{ t('stamp.aligned') }}</span>
-      <span class="opt-desc">{{ tx('保持相对位移连续覆盖', 'Keep relative offset') }}</span>
       <NSwitch v-model:value="store.stampAligned" size="small" />
     </div>
 
@@ -101,12 +93,6 @@ watch(() => store.loaded, ensureStampActive)
         </button>
       </div>
     </div>
-
-    <p class="tip">
-      {{ tx('快捷键：', 'Shortcuts: ') }}
-      <span class="kbd">[</span> / <span class="kbd">]</span> {{ tx('调笔刷大小', 'Resize brush') }} ·
-      <span class="kbd">Alt</span>+{{ tx('单击快速换样点', 'Click quick re-sample') }}
-    </p>
   </div>
 </template>
 
@@ -115,53 +101,34 @@ watch(() => store.loaded, ensureStampActive)
   display: flex;
   flex-direction: column;
   gap: 12px;
+  max-width: 420px;
 }
 
-.step-card {
+.status-strip {
   display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 10px 11px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
   border-radius: var(--r-2);
   background: var(--accent-soft);
   border: 1px solid var(--accent-line);
+  color: var(--accent-text);
 }
-.step-card.ready {
-  background: rgba(22, 163, 74, 0.14);
-  border-color: rgba(34, 197, 94, 0.45);
+.status-strip.ready {
+  background: var(--status-ok-bg);
+  border-color: var(--border-default);
+  color: var(--status-ok-ink);
 }
-.step-badge {
-  width: 20px;
-  height: 20px;
+.status-dot {
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: var(--accent);
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  background: currentColor;
   flex: none;
-  margin-top: 1px;
 }
-.step-card.ready .step-badge {
-  background: #16a34a;
-}
-.step-body {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-.step-title {
+.status-text {
   font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-}
-.step-desc {
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--text-2);
+  font-weight: 500;
 }
 
 .sliders {
@@ -172,18 +139,14 @@ watch(() => store.loaded, ensureStampActive)
 .opt-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   padding: 4px 2px;
 }
 .opt-label {
-  font-size: 11.5px;
-  color: var(--text-2);
+  font-size: 12px;
+  color: var(--ink-secondary);
   font-weight: 500;
-}
-.opt-desc {
-  flex: 1;
-  font-size: 10.5px;
-  color: var(--text-3);
 }
 
 .btn-grid {
@@ -204,18 +167,18 @@ watch(() => store.loaded, ensureStampActive)
   height: 30px;
   padding: 0 10px;
   border-radius: var(--r-2);
-  border: 1px solid var(--line-2);
-  background: var(--surface-1);
-  color: var(--text-2);
-  font-size: 11.5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.14s var(--ease);
+  transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease);
 }
 .action-btn:hover {
-  background: var(--surface-2);
-  color: var(--text);
-  border-color: var(--line-3);
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
 }
 .action-btn.primary.on {
   background: var(--accent-soft);
@@ -224,15 +187,8 @@ watch(() => store.loaded, ensureStampActive)
   font-weight: 600;
 }
 .action-btn.danger:hover {
-  background: rgba(220, 38, 38, 0.15);
-  border-color: rgba(248, 113, 113, 0.45);
-  color: var(--danger);
-}
-
-.tip {
-  margin: 2px 0 0;
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: var(--text-3);
+  background: var(--status-err-bg);
+  border-color: var(--status-err-ink);
+  color: var(--status-err-ink);
 }
 </style>

@@ -552,16 +552,10 @@ async function onSavePrefs(): Promise<void> {
       <header class="panel-head">
         <div class="head-left">
           <div class="head-title-row">
-            <Icon name="settings" :size="16" />
-            <h3>{{ tx('接口配置面板', 'API Provider Settings') }}</h3>
+            <Icon name="settings" :size="15" />
+            <h3>{{ tx('接口配置', 'API Provider Settings') }}</h3>
             <span class="file-pill">api.json</span>
           </div>
-          <p class="head-desc">
-            {{ tx(
-              '独立管理语言模型与生图模型接口，内置常用官方接口预设，填入 API Key 即可使用，配置自动保存至程序目录 api.json。',
-              'Manage Language and Image Generation providers separately. Pick a built-in preset and enter your API Key — saved to api.json.'
-            ) }}
-          </p>
         </div>
         <button type="button" class="mini square" :title="t('aiSet.close')" @click="store.aiSettingsOpen = false">
           <Icon name="close" :size="13" />
@@ -578,7 +572,7 @@ async function onSavePrefs(): Promise<void> {
         >
           <Icon name="sliders" :size="13" />
           <span>{{ tx('接口配置', 'API Providers') }}</span>
-          <span class="tab-count">{{ draft.providers.length }}</span>
+          <span class="tab-count num">{{ draft.providers.length }}</span>
         </button>
         <button
           type="button"
@@ -599,16 +593,13 @@ async function onSavePrefs(): Promise<void> {
           <section class="add-entry-grid">
             <button type="button" class="entry-card llm" @click="openAddProvider('llm')">
               <div class="entry-icon llm">
-                <Icon name="chat" :size="18" />
+                <Icon name="chat" :size="17" />
               </div>
               <div class="entry-main">
                 <div class="entry-title-row">
                   <span class="entry-title">{{ tx('添加语言模型接口', 'Add Language Model API') }}</span>
                   <span class="entry-cta">+ {{ tx('添加', 'Add') }}</span>
                 </div>
-                <p class="entry-desc">
-                  {{ tx('用于 AI 智能调色、多模态照片讨论与参数生成', 'For AI Grading, multimodal chat & adjustment generation') }}
-                </p>
                 <div class="entry-tags">
                   <span>OpenAI</span>
                   <span>Anthropic</span>
@@ -622,16 +613,13 @@ async function onSavePrefs(): Promise<void> {
 
             <button type="button" class="entry-card image" @click="openAddProvider('image')">
               <div class="entry-icon image">
-                <Icon name="image" :size="18" />
+                <Icon name="image" :size="17" />
               </div>
               <div class="entry-main">
                 <div class="entry-title-row">
                   <span class="entry-title">{{ tx('添加生图模型接口', 'Add Image Model API') }}</span>
                   <span class="entry-cta">+ {{ tx('添加', 'Add') }}</span>
                 </div>
-                <p class="entry-desc">
-                  {{ tx('用于 AI 图生图、局部重绘与创意画面生成', 'For AI image editing, restyling & generation') }}
-                </p>
                 <div class="entry-tags">
                   <span>OpenAI</span>
                   <span>Anthropic</span>
@@ -1039,12 +1027,11 @@ async function onSavePrefs(): Promise<void> {
             <div class="step-head">
               <span class="step-num">4</span>
               <span class="step-title">{{ tx('模型设置', 'Model Settings') }}</span>
-              <span class="step-sub">{{ tx('可选，留空将自动使用最佳默认参数', 'Optional — leave blank for smart defaults') }}</span>
             </div>
 
             <!-- 语言模型参数 -->
             <template v-if="editorKind === 'llm'">
-              <!-- 默认思考深度（简洁线点式滑条） -->
+              <!-- 默认思考深度 -->
               <div class="thinking-box">
                 <div class="setting-head">
                   <span class="f-label-top">{{ tx('默认思考深度', 'Default Thinking Depth') }}</span>
@@ -1078,15 +1065,11 @@ async function onSavePrefs(): Promise<void> {
                   </div>
                 </div>
 
-                <span class="setting-hint">
-                  {{ tx('适配 OpenAI / Anthropic / Gemini / DeepSeek / 通义等推理参数，不支持的模型自动降级', 'Maps to reasoning_effort / thinking budget; auto-falls back if unsupported') }}
-                </span>
-
                 <div
                   v-if="editingProvider.settings.thinkingEffort && editingProvider.settings.thinkingEffort !== 'off'"
                   class="budget-row"
                 >
-                  <span class="f-label-top">{{ tx('自定义思考 Token 预算（可选，适用于 Claude / Gemini）', 'Custom Thinking Token Budget (Optional, Claude / Gemini)') }}</span>
+                  <span class="f-label-top">{{ tx('自定义思考 Token 预算（可选）', 'Custom Thinking Token Budget') }}</span>
                   <div class="budget-controls">
                     <NInputNumber
                       :value="editingProvider.settings.thinkingBudget ?? null"
@@ -1095,7 +1078,7 @@ async function onSavePrefs(): Promise<void> {
                       :max="65536"
                       :step="1024"
                       size="small"
-                      :placeholder="tx('留空按档位自动分配', 'Auto by effort level')"
+                      :placeholder="tx('自动', 'Auto')"
                       @update:value="(v: number | null) => { if (editingProvider) editingProvider.settings.thinkingBudget = v }"
                     />
                     <div class="quick-toks">
@@ -1117,8 +1100,8 @@ async function onSavePrefs(): Promise<void> {
                   <div class="setting-head">
                     <span class="f-label-top">Temperature ({{ tx('采样温度', 'Creativity') }})</span>
                     <div class="setting-toggle">
-                      <span class="hint-inline">
-                        {{ customTempEnabled ? (editingProvider.settings.temperature ?? 0.4).toFixed(2) : tx('按场景自动', 'Auto') }}
+                      <span class="hint-inline num">
+                        {{ customTempEnabled ? (editingProvider.settings.temperature ?? 0.4).toFixed(2) : tx('自动', 'Auto') }}
                       </span>
                       <NSwitch v-model:value="customTempEnabled" size="small" />
                     </div>
@@ -1132,17 +1115,14 @@ async function onSavePrefs(): Promise<void> {
                     :tooltip="false"
                     @update:value="(v: number) => { if (editingProvider) editingProvider.settings.temperature = v }"
                   />
-                  <span v-else class="setting-hint">
-                    {{ tx('AI 调色参数默认 0.2（更稳定），讨论模式默认 0.7', '0.2 for grading params, 0.7 for photo chat') }}
-                  </span>
                 </div>
 
                 <div class="setting-item">
                   <div class="setting-head">
                     <span class="f-label-top">Top-P ({{ tx('核采样', 'Nucleus') }})</span>
                     <div class="setting-toggle">
-                      <span class="hint-inline">
-                        {{ customTopPEnabled ? (editingProvider.settings.topP ?? 0.9).toFixed(2) : tx('模型默认', 'Default') }}
+                      <span class="hint-inline num">
+                        {{ customTopPEnabled ? (editingProvider.settings.topP ?? 0.9).toFixed(2) : tx('默认', 'Default') }}
                       </span>
                       <NSwitch v-model:value="customTopPEnabled" size="small" />
                     </div>
@@ -1156,9 +1136,6 @@ async function onSavePrefs(): Promise<void> {
                     :tooltip="false"
                     @update:value="(v: number) => { if (editingProvider) editingProvider.settings.topP = v }"
                   />
-                  <span v-else class="setting-hint">
-                    {{ tx('保持关闭由服务端决定，避免与温度冲突', 'Leave off unless needed to avoid conflicts with temperature') }}
-                  </span>
                 </div>
 
                 <div class="setting-item">
@@ -1199,14 +1176,14 @@ async function onSavePrefs(): Promise<void> {
               </div>
 
               <label class="field-col mt-8">
-                <span class="f-label-top">{{ tx('附加系统提示词（可选，作用于该接口的所有对话/调色）', 'Extra System Prompt (Optional)') }}</span>
+                <span class="f-label-top">{{ tx('附加系统提示词（可选）', 'Extra System Prompt (Optional)') }}</span>
                 <NInput
                   :value="editingProvider.settings.systemPrompt ?? ''"
                   type="textarea"
                   :autosize="{ minRows: 2, maxRows: 3 }"
                   size="small"
                   maxlength="1000"
-                  :placeholder="tx('例如：回答尽量精炼，调色偏好克制的富士胶片风格', 'Optional extra instructions for this provider')"
+                  :placeholder="tx('可选', 'Optional')"
                   @update:value="(v: string) => { if (editingProvider) editingProvider.settings.systemPrompt = v }"
                 />
               </label>
@@ -1226,7 +1203,7 @@ async function onSavePrefs(): Promise<void> {
                 </label>
 
                 <label class="field-col">
-                  <span class="f-label-top">{{ tx('画面比例 (Aspect Ratio · Gemini 等)', 'Aspect Ratio (Gemini, etc.)') }}</span>
+                  <span class="f-label-top">{{ tx('画面比例 (Aspect Ratio)', 'Aspect Ratio') }}</span>
                   <NSelect
                     :value="editingProvider.settings.aspectRatio ?? ''"
                     :options="IMAGE_ASPECT_OPTIONS"
@@ -1277,7 +1254,6 @@ async function onSavePrefs(): Promise<void> {
         <section class="glass-card form-card">
           <div class="step-head">
             <span class="step-title">{{ tx('AI 调色默认偏好', 'AI Grading Defaults') }}</span>
-            <span class="step-sub">{{ tx('作用于顶栏「AI 调色」与助手参数调整', 'Applies to AI Grade & Assistant parameter mode') }}</span>
           </div>
 
           <label class="field-col">
@@ -1286,7 +1262,7 @@ async function onSavePrefs(): Promise<void> {
               v-model:value="draft.intent"
               type="textarea"
               :autosize="{ minRows: 2, maxRows: 4 }"
-              :placeholder="tx('可选，例如：暖调黄昏电影感 / 日系通透胶片 / 高反差黑白', 'Optional style prompt for AI Grade')"
+              :placeholder="tx('可选，例如：暖调黄昏 / 高反差黑白', 'Optional style prompt')"
               size="small"
               maxlength="600"
               show-count
@@ -1296,7 +1272,7 @@ async function onSavePrefs(): Promise<void> {
           <div class="strength-row mt-10">
             <div class="label-row">
               <span class="f-label-top">{{ tx('AI 参数强度缩放', 'AI Strength Scale') }}</span>
-              <b class="strength-val">{{ Math.round(draft.strength * 100) }}%</b>
+              <b class="strength-val num">{{ Math.round(draft.strength * 100) }}%</b>
             </div>
             <NSlider
               v-model:value="draft.strength"
@@ -1305,9 +1281,6 @@ async function onSavePrefs(): Promise<void> {
               :step="0.05"
               :tooltip="false"
             />
-            <span class="setting-hint">
-              {{ tx('统一缩放 AI 返回的调色幅度（默认 60%），数值越小越克制自然。', 'Scales all AI-suggested slider values (default 60%) to prevent over-processing.') }}
-            </span>
           </div>
 
           <div class="prefs-save-row">
@@ -1322,14 +1295,13 @@ async function onSavePrefs(): Promise<void> {
         <section class="glass-card form-card">
           <div class="le-title">
             {{ t('aiSet.tabLocal') }}
-            <span v-if="localReady" class="le-ok">{{ tx('已就绪 · 默认本地运行', 'Ready · Offline Local') }}</span>
+            <span v-if="localReady" class="le-ok">{{ tx('已就绪', 'Ready') }}</span>
           </div>
-          <p class="le-desc">{{ t('aiSet.localDesc') }}</p>
           <template v-if="local">
             <div v-for="(st, key) in local.models" :key="key" class="le-model">
               <span :class="st.ready ? 'le-dot ok' : 'le-dot'" />
               <span class="le-name">{{ st.file }}</span>
-              <span class="le-size">{{ (st.size / 1024 / 1024).toFixed(1) }} MB</span>
+              <span class="le-size num">{{ (st.size / 1024 / 1024).toFixed(1) }} MB</span>
             </div>
           </template>
           <p v-if="local && !local.runtime" class="le-warn">
@@ -1342,7 +1314,7 @@ async function onSavePrefs(): Promise<void> {
           </div>
           <div v-if="downloading" class="le-progress">
             <div class="bar"><div class="fill" :style="{ width: dlPercent + '%' }" /></div>
-            <span class="pct">{{ dlPercent }}%</span>
+            <span class="pct num">{{ dlPercent }}%</span>
             <span class="cur">{{ dlCurrent }}</span>
           </div>
           <p v-if="dlError" class="le-warn">{{ dlError }}</p>
@@ -1369,7 +1341,6 @@ async function onSavePrefs(): Promise<void> {
         </template>
 
         <template v-else>
-          <span class="save-hint">{{ tx('接口改动将实时同步写入 api.json', 'Changes sync directly to api.json') }}</span>
           <span class="spacer" />
           <NButton size="small" type="primary" @click="store.aiSettingsOpen = false">
             {{ tx('完成', 'Done') }}
@@ -1423,10 +1394,10 @@ async function onSavePrefs(): Promise<void> {
   line-height: 1.5;
 }
 .file-pill {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: var(--r-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   color: var(--accent-text);
   background: var(--accent-soft);
   border: 1px solid var(--accent-line);
@@ -1438,8 +1409,8 @@ async function onSavePrefs(): Promise<void> {
   align-items: center;
   gap: 6px;
   padding: 8px 18px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
 }
 .ptab {
   display: inline-flex;
@@ -1448,26 +1419,27 @@ async function onSavePrefs(): Promise<void> {
   height: 29px;
   padding: 0 12px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--r-2);
   background: transparent;
-  color: var(--text-3);
+  color: var(--ink-muted);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s var(--ease);
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
 }
-.ptab:hover { color: var(--text-2); background: var(--surface-2); }
+.ptab:hover { color: var(--ink-primary); background: var(--bg-hover); }
 .ptab.on {
   color: var(--accent-text);
   background: var(--accent-soft);
   border-color: var(--accent-line);
+  font-weight: 600;
 }
 .tab-count {
   padding: 0 5px;
-  border-radius: 999px;
-  font-size: 10px;
+  border-radius: var(--r-1);
+  font-size: 10.5px;
   background: var(--surface-2);
-  color: var(--text-2);
+  color: var(--ink-secondary);
 }
 
 .panel-body {
@@ -1482,8 +1454,8 @@ async function onSavePrefs(): Promise<void> {
 
 .glass-card {
   border-radius: var(--r-2);
-  background: var(--surface-1);
-  border: 1px solid var(--line);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 /* ---------- 双添加入口卡片 ---------- */
@@ -1496,39 +1468,38 @@ async function onSavePrefs(): Promise<void> {
   display: flex;
   align-items: flex-start;
   gap: 11px;
-  padding: 13px 14px;
-  border-radius: 10px;
-  border: 1.5px solid var(--line-2);
-  background: var(--surface-1);
+  padding: 12px 14px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-subtle);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.16s var(--ease), background 0.16s var(--ease), transform 0.14s var(--ease);
+  transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
 }
 .entry-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-primary);
   background: var(--accent-soft);
-  transform: translateY(-1px);
 }
 .entry-icon {
   flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 9px;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-2);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .entry-icon.llm {
-  background: rgba(59, 130, 246, 0.18);
-  color: var(--accent);
-  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-line);
 }
 .entry-icon.image {
-  background: rgba(16, 185, 129, 0.18);
-  color: var(--success);
-  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: var(--status-ok-bg);
+  color: var(--status-ok-ink);
+  border: 1px solid var(--border-default);
 }
-.entry-main { flex: 1; min-width: 0; }
+.entry-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
 .entry-title-row {
   display: flex;
   align-items: center;
@@ -1537,24 +1508,18 @@ async function onSavePrefs(): Promise<void> {
 }
 .entry-title {
   font-size: 13px;
-  font-weight: 700;
-  color: var(--text);
+  font-weight: 600;
+  color: var(--ink-primary);
 }
 .entry-cta {
   flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--r-1);
+  font-size: 11px;
+  font-weight: 500;
   background: var(--accent-soft);
   color: var(--accent-text);
   border: 1px solid var(--accent-line);
-}
-.entry-desc {
-  margin: 4px 0 8px;
-  font-size: 11px;
-  color: var(--text-3);
-  line-height: 1.45;
 }
 .entry-tags {
   display: flex;
@@ -1563,9 +1528,9 @@ async function onSavePrefs(): Promise<void> {
 }
 .entry-tags span {
   padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10px;
-  color: var(--text-2);
+  border-radius: var(--r-1);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
   background: var(--surface-2);
 }
 
@@ -1583,9 +1548,9 @@ async function onSavePrefs(): Promise<void> {
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--ink-primary);
 }
-.save-ok { font-size: 11px; color: var(--success); }
+.save-ok { font-size: 11.5px; color: var(--status-ok-ink); }
 .defaults-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1598,16 +1563,16 @@ async function onSavePrefs(): Promise<void> {
   min-width: 0;
 }
 .f-label-top {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  color: var(--text-2);
+  color: var(--ink-secondary);
 }
 .count-pill {
   padding: 0 6px;
-  border-radius: 999px;
-  font-size: 10px;
+  border-radius: var(--r-1);
+  font-size: 10.5px;
   background: var(--surface-2);
-  color: var(--text-2);
+  color: var(--ink-secondary);
 }
 
 /* ---------- 分组接口列表 ---------- */
@@ -1620,8 +1585,8 @@ async function onSavePrefs(): Promise<void> {
 }
 .empty-box {
   padding: 12px 14px;
-  font-size: 11px;
-  color: var(--text-3);
+  font-size: 11.5px;
+  color: var(--ink-muted);
   line-height: 1.55;
 }
 .provider-list { display: flex; flex-direction: column; gap: 7px; }
@@ -1631,18 +1596,18 @@ async function onSavePrefs(): Promise<void> {
   gap: 10px;
   padding: 10px 12px;
   cursor: pointer;
-  transition: border-color 0.14s var(--ease), background 0.14s var(--ease);
+  transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
 }
 .prov-card:hover {
   border-color: var(--accent-line);
-  background: var(--surface-2);
+  background: var(--bg-hover);
 }
 .prov-card.disabled { opacity: 0.62; }
 .brand-dot {
   flex: none;
   width: 30px;
   height: 30px;
-  border-radius: 7px;
+  border-radius: var(--r-2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1661,43 +1626,43 @@ async function onSavePrefs(): Promise<void> {
 .prov-name {
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--ink-primary);
 }
 .fmt-pill {
   padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10px;
+  border-radius: var(--r-1);
+  font-size: 10.5px;
   background: var(--surface-2);
-  color: var(--text-2);
+  color: var(--ink-secondary);
 }
 .def-pill {
   padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10px;
+  border-radius: var(--r-1);
+  font-size: 10.5px;
   font-weight: 600;
   background: var(--accent-soft);
   color: var(--accent-text);
   border: 1px solid var(--accent-line);
 }
 .def-pill.img {
-  background: rgba(16, 185, 129, 0.16);
-  color: var(--success);
-  border-color: rgba(16, 185, 129, 0.4);
+  background: var(--status-ok-bg);
+  color: var(--status-ok-ink);
+  border-color: var(--border-default);
 }
 .state-pill {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
 }
-.state-pill.ok { color: var(--success); }
-.state-pill.warn { color: var(--warn); }
-.state-pill.off { color: var(--text-3); }
+.state-pill.ok { color: var(--status-ok-ink); }
+.state-pill.warn { color: var(--status-warn-ink); }
+.state-pill.off { color: var(--ink-muted); }
 .prov-sub {
   margin-top: 3px;
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 10.5px;
-  color: var(--text-3);
+  font-size: 11px;
+  color: var(--ink-muted);
   overflow: hidden;
   white-space: nowrap;
 }
@@ -1705,7 +1670,7 @@ async function onSavePrefs(): Promise<void> {
   max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: var(--font-mono);
 }
 .prov-models {
   overflow: hidden;
@@ -1731,15 +1696,15 @@ async function onSavePrefs(): Promise<void> {
   gap: 5px;
   height: 27px;
   padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--line-2);
-  background: var(--surface-1);
-  color: var(--text-2);
-  font-size: 11.5px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
-.back-btn:hover { border-color: var(--accent-line); color: var(--text); }
+.back-btn:hover { border-color: var(--accent-line); color: var(--ink-primary); }
 .editor-title-wrap {
   flex: 1;
   display: flex;
@@ -1750,7 +1715,7 @@ async function onSavePrefs(): Promise<void> {
 .role-badge {
   flex: none;
   padding: 2px 7px;
-  border-radius: 5px;
+  border-radius: var(--r-1);
   font-size: 10.5px;
   font-weight: 600;
 }
@@ -1760,9 +1725,9 @@ async function onSavePrefs(): Promise<void> {
   border: 1px solid var(--accent-line);
 }
 .role-badge.image {
-  background: rgba(16, 185, 129, 0.16);
-  color: var(--success);
-  border: 1px solid rgba(16, 185, 129, 0.4);
+  background: var(--status-ok-bg);
+  color: var(--status-ok-ink);
+  border: 1px solid var(--border-default);
 }
 .editor-title {
   font-size: 13px;
@@ -1903,9 +1868,9 @@ async function onSavePrefs(): Promise<void> {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: var(--r-1);
+  font-size: 10.5px;
   color: var(--accent-text);
   background: var(--accent-soft);
 }
@@ -2258,7 +2223,7 @@ async function onSavePrefs(): Promise<void> {
 .le-progress .bar {
   flex: 1;
   height: 6px;
-  border-radius: 99px;
+  border-radius: 3px;
   background: var(--surface-2);
   overflow: hidden;
 }

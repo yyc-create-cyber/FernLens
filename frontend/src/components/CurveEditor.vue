@@ -408,24 +408,4 @@ function resetChannel(): void {
   height: 100%;
   cursor: crosshair;
 }
-
-/* 有说明的区域：右下角一枚极淡的问号，暗示可以停一下看解释 */
-.plot.has-hint::after {
-  content: "?";
-  position: absolute;
-  right: 6px;
-  bottom: 5px;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: rgba(255, 243, 228, 0.06);
-  color: var(--text-3);
-  font-family: var(--font-display);
-  font-size: 9px;
-  line-height: 13px;
-  text-align: center;
-  pointer-events: none;
-  transition: color 0.14s var(--ease), background 0.14s var(--ease);
-}
-.plot.has-hint:hover::after { color: var(--accent); background: var(--accent-soft); }
 </style>

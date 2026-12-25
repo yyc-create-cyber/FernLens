@@ -11,9 +11,9 @@ import {
 import { openExternalUrl } from '@/api/client'
 import {
   useEditor, aiConfigured, openAiChat, openAiSettings, openAiStudio,
-  openPrefs, openSidebarSection, setShowHistogramOverlay, toggleBlackwhite,
+  openPrefs, openSidebarSection, setShowHistogram, setSidebarPosition, toggleBlackwhite,
   triggerZoom, createWorkspaceTab, exportBurnedVideo,
-  enterCrop, rotate90, rotate180, flipImage,
+  enterCrop, rotate90, rotate180, flipImage, type SidebarPosition,
 } from '@/stores/editor'
 
 const emit = defineEmits<{
@@ -33,6 +33,17 @@ const openSub = ref<string | null>(null)
 const blackwhite = computed(() => store.adjustments.blackwhite > 0)
 const isVideo = computed(() => store.mediaType === 'video')
 const isPhoto = computed(() => store.mediaType === 'photo')
+
+const SIDEBAR_POSITIONS: { id: SidebarPosition; zh: string; en: string }[] = [
+  { id: 'left', zh: '左侧', en: 'Left' },
+  { id: 'right', zh: '右侧', en: 'Right' },
+  { id: 'bottom', zh: '下部', en: 'Bottom' },
+]
+
+function sidebarPosLabel(pos: SidebarPosition): string {
+  const hit = SIDEBAR_POSITIONS.find((p) => p.id === pos)
+  return hit ? tx(hit.zh, hit.en) : tx('右侧', 'Right')
+}
 
 function themeLabel(meta: ThemeMeta): string {
   return lang.value === 'en' ? meta.nameEn : meta.nameZh
@@ -337,12 +348,35 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="menu-item"
-            :title="tx('开启后在图片上方持续显示直方图', 'Keep histogram visible over the image canvas')"
-            @click="runAndClose(() => setShowHistogramOverlay(!store.showHistogramOverlay))"
+            @click="runAndClose(() => setShowHistogram(!store.showHistogram))"
           >
-            <span class="mi-check">{{ store.showHistogramOverlay ? '✓' : '' }}</span>
+            <span class="mi-check">{{ store.showHistogram ? '✓' : '' }}</span>
             <span class="mi-label">{{ tx('显示直方图', 'Show Histogram') }}</span>
           </button>
+
+          <div
+            class="menu-item has-sub"
+            @mouseenter="openSub = 'view-sidebar-pos'"
+            @click.stop="openSub = openSub === 'view-sidebar-pos' ? null : 'view-sidebar-pos'"
+          >
+            <span class="mi-check" />
+            <span class="mi-label">{{ tx('边栏位置', 'Panel Position') }}</span>
+            <span class="mi-sub-val">{{ sidebarPosLabel(store.sidebarPosition) }}</span>
+            <span class="mi-arrow">›</span>
+
+            <div v-if="openSub === 'view-sidebar-pos'" class="menu-subpopup" role="menu" @click.stop>
+              <button
+                v-for="pos in SIDEBAR_POSITIONS"
+                :key="pos.id"
+                type="button"
+                class="menu-item"
+                @click="runAndClose(() => setSidebarPosition(pos.id))"
+              >
+                <span class="mi-check">{{ store.sidebarPosition === pos.id ? '✓' : '' }}</span>
+                <span class="mi-label">{{ tx(pos.zh, pos.en) }}</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

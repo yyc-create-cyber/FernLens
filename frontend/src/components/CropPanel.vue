@@ -197,13 +197,6 @@ watch(() => store.loaded, ensureCropActive)
         </button>
       </div>
     </section>
-
-    <p class="tip">
-      {{ tx('拖拽画面上的裁剪框边角或内部即可裁切；', 'Drag crop handles or inside the frame to crop; ') }}
-      <span class="kbd">Enter</span> {{ t('crop.apply') }} ·
-      <span class="kbd">Esc</span> {{ t('crop.done') }} ·
-      <span class="kbd">C</span> {{ tx('切换裁剪', 'Toggle Crop') }}
-    </p>
   </div>
 </template>
 

@@ -89,16 +89,6 @@ async function onFileChosen(e: Event): Promise<void> {
       <button class="mini" @click="cancelSave">{{ tx('取消', 'Cancel') }}</button>
     </div>
 
-    <div class="fp-note">
-      <div class="fp-note-head"><span class="fp-dot" />{{ tx('滤镜只包含全局影调与色轮', 'Global look presets') }}</div>
-      <p>
-        {{ tx(
-          '包含全局影调、质感、曲线与分级色轮。点选预设会先复位再套用，不会与上一个预设叠加。',
-          'Applies global tone, clarity, curves and 3-way color grading cleanly without stacking masks or crops.'
-        ) }}
-      </p>
-    </div>
-
     <div class="sec-title">{{ t('filters.builtin') }}</div>
     <div class="fgrid">
       <button
@@ -115,7 +105,7 @@ async function onFileChosen(e: Event): Promise<void> {
     </div>
 
     <div class="sec-title">
-      {{ t('filters.custom') }} <span class="sec-count">{{ custom.length }}</span>
+      {{ t('filters.custom') }} <span class="sec-count num">{{ custom.length }}</span>
     </div>
     <div v-if="!custom.length" class="empty">
       {{ t('filters.emptyCustom') }}
@@ -129,53 +119,17 @@ async function onFileChosen(e: Event): Promise<void> {
     >
       <span class="fthumb sm" :style="{ background: filterSwatch(p.look) }" />
       <span class="fname grow">{{ p.name }}</span>
-      <button class="mini square" title="导出此滤镜为 JSON" @click.stop="onExport(p)">
+      <button class="mini square" :title="tx('导出', 'Export')" @click.stop="onExport(p)">
         <Icon name="download" :size="11" />
       </button>
-      <button class="mini square danger" title="删除此滤镜" @click.stop="onDelete(p)">
+      <button class="mini square danger" :title="tx('删除', 'Delete')" @click.stop="onDelete(p)">
         <Icon name="close" :size="11" />
       </button>
     </div>
-
-    <p class="pane-tip">
-      蒙版与取色点跟具体画面绑定，跨图复用会错位，所以不写进滤镜。
-      套用后被覆盖的字段可以在「历史」里撤销。
-    </p>
   </div>
 </template>
 
 <style scoped>
-/* 顶部说明：明确滤镜的能力边界，避免误以为能带走蒙版/裁剪 */
-.fp-note {
-  margin: 10px 0 2px;
-  padding: 8px 9px 9px;
-  border-radius: var(--r-2);
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
-}
-.fp-note-head {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--accent-text);
-}
-.fp-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex: none;
-}
-.fp-note p {
-  margin: 5px 0 0;
-  font-size: 10.5px;
-  line-height: 1.65;
-  color: var(--text-2);
-}
-.fp-note p.fp-note-warn { color: var(--text-3); }
-
 .fp-tools {
   display: flex;
   gap: 6px;

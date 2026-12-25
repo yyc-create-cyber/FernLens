@@ -123,14 +123,25 @@ function persistCustomFilters(): void {
   } catch { /* 忽略配额错误 */ }
 }
 
-const HISTOGRAM_OVERLAY_KEY = 'fernlens.histogram-overlay'
-function loadHistogramOverlay(): boolean {
+const SHOW_HISTOGRAM_KEY = 'fernlens.show-histogram'
+function loadShowHistogram(): boolean {
   try {
-    const raw = localStorage.getItem(HISTOGRAM_OVERLAY_KEY)
+    const raw = localStorage.getItem(SHOW_HISTOGRAM_KEY)
+    if (raw === null) return true
     return raw === '1' || raw === 'true'
   } catch {
-    return false
+    return true
   }
+}
+
+export type SidebarPosition = 'left' | 'right' | 'bottom'
+const SIDEBAR_POS_KEY = 'fernlens.sidebar-position'
+function loadSidebarPosition(): SidebarPosition {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_POS_KEY)
+    if (raw === 'left' || raw === 'right' || raw === 'bottom') return raw
+  } catch { /* ignore */ }
+  return 'right'
 }
 
 export interface WorkspaceTab {
@@ -190,7 +201,8 @@ const state = reactive({
   aiChatOpen: false,
   aiWindowTab: 'chat' as 'chat' | 'image',
   aiBusy: null as AiMaskTarget | null,
-  showHistogramOverlay: loadHistogramOverlay(),
+  showHistogram: loadShowHistogram(),
+  sidebarPosition: loadSidebarPosition(),
   zoomCommand: { action: 'fit' as 'fit' | 'one' | 'in' | 'out' | 'pct', value: 100, seq: 0 },
   // 本地像素级引擎（SAM2 + U2Net + Depth Anything V2）
   localAI: null as LocalModelsStatus | null,
@@ -393,10 +405,17 @@ export function closeAiChat(): void {
   state.aiChatOpen = false
 }
 
-export function setShowHistogramOverlay(on: boolean): void {
-  state.showHistogramOverlay = on
+export function setShowHistogram(on: boolean): void {
+  state.showHistogram = on
   try {
-    localStorage.setItem(HISTOGRAM_OVERLAY_KEY, on ? '1' : '0')
+    localStorage.setItem(SHOW_HISTOGRAM_KEY, on ? '1' : '0')
+  } catch { /* ignore */ }
+}
+
+export function setSidebarPosition(pos: SidebarPosition): void {
+  state.sidebarPosition = pos
+  try {
+    localStorage.setItem(SIDEBAR_POS_KEY, pos)
   } catch { /* ignore */ }
 }
 

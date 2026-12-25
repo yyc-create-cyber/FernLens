@@ -438,14 +438,13 @@ onBeforeUnmount(() => {
                       @update:value="(v: number) => { store.cropAngle = v }" />
         </div>
         <span class="grow" />
-        <span class="sub-hint"><span class="kbd">Enter</span> {{ t('crop.apply') }} · <span class="kbd">Esc</span> {{ t('crop.done') }}</span>
         <button type="button" class="btn" :disabled="store.cropPending" @click="resetCropBox">{{ t('crop.reset') }}</button>
         <button type="button" class="btn solid" :disabled="store.cropPending" @click="applyCrop">{{ t('crop.apply') }}</button>
         <button type="button" class="btn" @click="cancelCrop">{{ t('crop.done') }}</button>
       </div>
 
       <!-- 舞台 + 面板 -->
-      <div class="body">
+      <div class="body" :class="`side-${store.sidebarPosition}`">
         <div class="stage">
           <Viewport @open="onOpenClick" />
           <div v-if="store.mediaType === 'video'" class="videobar-wrap">
@@ -457,11 +456,7 @@ onBeforeUnmount(() => {
         </div>
 
         <aside class="side">
-          <div class="side-head">
-            <Histogram :hist="store.histogram" />
-          </div>
-
-          <nav class="tabs">
+          <nav v-if="store.sidebarPosition === 'bottom'" class="tabs">
             <button
               v-for="item in TABS"
               :key="item.key"
@@ -473,132 +468,148 @@ onBeforeUnmount(() => {
             >{{ item.label }}</button>
           </nav>
 
-          <div ref="sideBodyEl" class="side-body">
-            <!-- 局部调整提示条 -->
-            <div v-if="isMaskTarget" class="banner">
-              <span class="banner-dot" />
-              <span class="banner-text">{{ maskName }} · {{ tx('局部调整中', 'Local Mask Edit') }}</span>
-              <button class="mini square" :class="{ on: maskOverlayVisible() }"
-                      :title="`${t('mask.showOverlay')} (O)`" @click="toggleMaskOverlay()">
-                <Icon name="eye" :size="11" />
-              </button>
-              <button class="mini" @click="exitMaskEdit()">{{ t('crop.done') }}</button>
+          <div class="side-dock-main">
+            <div v-if="store.showHistogram" class="side-head">
+              <Histogram :hist="store.histogram" />
             </div>
 
-            <template v-if="!store.loaded">
-              <div class="pane-empty">
-                <Icon name="image" :size="26" :stroke="1.2" />
-                <p>{{ t('app.noImage') }}</p>
-                <span>{{ t('app.dropTitle') }}</span>
-              </div>
-            </template>
+            <nav v-if="store.sidebarPosition !== 'bottom'" class="tabs">
+              <button
+                v-for="item in TABS"
+                :key="item.key"
+                class="tab"
+                :class="{ on: tab === item.key, disabled: item.disabled }"
+                :disabled="item.disabled"
+                :title="item.title"
+                @click="!item.disabled && (tab = item.key)"
+              >{{ item.label }}</button>
+            </nav>
 
-            <template v-else>
-              <!-- 光线（含影调滑块 + 曲线） -->
-              <div v-if="tab === 'light'" class="sec-stack">
-                <section ref="secLightSliders" class="acc-sec">
-                  <button type="button" class="acc-head" @click="sections.lightTone = !sections.lightTone">
-                    <span class="acc-caret" :class="{ open: sections.lightTone }">▸</span>
-                    <span class="acc-title">{{ tx('影调与曝光', 'Tone & Exposure') }}</span>
-                  </button>
-                  <div v-show="sections.lightTone" class="acc-body stack">
-                    <SliderRow :label="t('param.exposure')" :hint="HINT.exposure"
-                               :min="-5" :max="5" :step="0.01" :decimals="2" suffix=" EV"
-                               v-model="target.exposure" @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.contrast')" :hint="HINT.contrast" :min="-100" :max="100" v-model="target.contrast"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.highlights')" :hint="HINT.highlights" :min="-100" :max="100" v-model="target.highlights"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.shadows')" :hint="HINT.shadows" :min="-100" :max="100" v-model="target.shadows"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.whites')" :hint="HINT.whites" :min="-100" :max="100" v-model="target.whites"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.blacks')" :hint="HINT.blacks" :min="-100" :max="100" v-model="target.blacks"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                  </div>
-                </section>
-
-                <section ref="secLightCurve" class="acc-sec">
-                  <button type="button" class="acc-head" @click="sections.lightCurve = !sections.lightCurve">
-                    <span class="acc-caret" :class="{ open: sections.lightCurve }">▸</span>
-                    <span class="acc-title">{{ t('tab.curve') }}</span>
-                  </button>
-                  <div v-show="sections.lightCurve" class="acc-body">
-                    <CurveEditor :curves="target.curves" :hist="store.histogram"
-                                 @changed="() => notifyChanged()" @committed="() => notifyCommitted()" />
-                  </div>
-                </section>
+            <div ref="sideBodyEl" class="side-body">
+              <!-- 局部调整提示条 -->
+              <div v-if="isMaskTarget" class="banner">
+                <span class="banner-dot" />
+                <span class="banner-text">{{ maskName }} · {{ tx('局部调整中', 'Local Mask Edit') }}</span>
+                <button class="mini square" :class="{ on: maskOverlayVisible() }"
+                        :title="`${t('mask.showOverlay')} (O)`" @click="toggleMaskOverlay()">
+                  <Icon name="eye" :size="11" />
+                </button>
+                <button class="mini" @click="exitMaskEdit()">{{ t('crop.done') }}</button>
               </div>
 
-              <!-- 颜色（含白平衡/饱和度 + 取色 + 分级） -->
-              <div v-else-if="tab === 'color'" class="sec-stack">
-                <section ref="secColorSliders" class="acc-sec">
-                  <button type="button" class="acc-head" @click="sections.colorBasic = !sections.colorBasic">
-                    <span class="acc-caret" :class="{ open: sections.colorBasic }">▸</span>
-                    <span class="acc-title">{{ tx('白平衡与饱和度', 'White Balance & Saturation') }}</span>
-                  </button>
-                  <div v-show="sections.colorBasic" class="acc-body stack">
-                    <SliderRow :label="t('param.temp')" :hint="HINT.temperature" :min="-100" :max="100" v-model="target.temperature"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.tint')" :hint="HINT.tint" :min="-100" :max="100" v-model="target.tint"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow :label="t('param.saturation')" :hint="HINT.saturation" :min="-100" :max="100" v-model="target.saturation"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                    <SliderRow v-if="!isMaskTarget" :label="t('param.vibrance')" :hint="HINT.vibrance"
-                               :min="-100" :max="100"
-                               v-model="store.adjustments.vibrance"
-                               @input="notifyChanged()" @release="notifyCommitted()" />
-                  </div>
-                </section>
+              <template v-if="!store.loaded">
+                <div class="pane-empty">
+                  <Icon name="image" :size="24" :stroke="1.25" />
+                  <p>{{ t('app.noImage') }}</p>
+                </div>
+              </template>
 
-                <section ref="secColorPicker" class="acc-sec">
-                  <button type="button" class="acc-head" @click="sections.colorPicker = !sections.colorPicker">
-                    <span class="acc-caret" :class="{ open: sections.colorPicker }">▸</span>
-                    <span class="acc-title">{{ t('tab.picker') }} · HSL</span>
-                    <span v-if="target.pickers.length" class="acc-badge num">{{ target.pickers.length }}</span>
-                  </button>
-                  <div v-show="sections.colorPicker" class="acc-body">
-                    <PickerPanel :pickers="target.pickers" />
-                  </div>
-                </section>
+              <template v-else>
+                <!-- 光线（含影调滑块 + 曲线） -->
+                <div v-if="tab === 'light'" class="sec-stack">
+                  <section ref="secLightSliders" class="acc-sec">
+                    <button type="button" class="acc-head" @click="sections.lightTone = !sections.lightTone">
+                      <span class="acc-caret" :class="{ open: sections.lightTone }">▸</span>
+                      <span class="acc-title">{{ tx('影调与曝光', 'Tone & Exposure') }}</span>
+                    </button>
+                    <div v-show="sections.lightTone" class="acc-body stack">
+                      <SliderRow :label="t('param.exposure')" :hint="HINT.exposure"
+                                 :min="-5" :max="5" :step="0.01" :decimals="2" suffix=" EV"
+                                 v-model="target.exposure" @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.contrast')" :hint="HINT.contrast" :min="-100" :max="100" v-model="target.contrast"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.highlights')" :hint="HINT.highlights" :min="-100" :max="100" v-model="target.highlights"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.shadows')" :hint="HINT.shadows" :min="-100" :max="100" v-model="target.shadows"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.whites')" :hint="HINT.whites" :min="-100" :max="100" v-model="target.whites"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.blacks')" :hint="HINT.blacks" :min="-100" :max="100" v-model="target.blacks"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                    </div>
+                  </section>
 
-                <section ref="secColorGrading" class="acc-sec">
-                  <button type="button" class="acc-head" @click="sections.colorGrading = !sections.colorGrading">
-                    <span class="acc-caret" :class="{ open: sections.colorGrading }">▸</span>
-                    <span class="acc-title">{{ t('tab.grading') }}</span>
-                  </button>
-                  <div v-show="sections.colorGrading" class="acc-body">
-                    <GradingPanel :adj="target" />
-                  </div>
-                </section>
-              </div>
+                  <section ref="secLightCurve" class="acc-sec">
+                    <button type="button" class="acc-head" @click="sections.lightCurve = !sections.lightCurve">
+                      <span class="acc-caret" :class="{ open: sections.lightCurve }">▸</span>
+                      <span class="acc-title">{{ t('tab.curve') }}</span>
+                    </button>
+                    <div v-show="sections.lightCurve" class="acc-body">
+                      <CurveEditor :curves="target.curves" :hist="store.histogram"
+                                   @changed="() => notifyChanged()" @committed="() => notifyCommitted()" />
+                    </div>
+                  </section>
+                </div>
 
-              <!-- 裁剪与旋转（视频编辑时不可用） -->
-              <CropPanel v-else-if="tab === 'crop'" />
+                <!-- 颜色（含白平衡/饱和度 + 取色 + 分级） -->
+                <div v-else-if="tab === 'color'" class="sec-stack">
+                  <section ref="secColorSliders" class="acc-sec">
+                    <button type="button" class="acc-head" @click="sections.colorBasic = !sections.colorBasic">
+                      <span class="acc-caret" :class="{ open: sections.colorBasic }">▸</span>
+                      <span class="acc-title">{{ tx('白平衡与饱和度', 'White Balance & Saturation') }}</span>
+                    </button>
+                    <div v-show="sections.colorBasic" class="acc-body stack">
+                      <SliderRow :label="t('param.temp')" :hint="HINT.temperature" :min="-100" :max="100" v-model="target.temperature"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.tint')" :hint="HINT.tint" :min="-100" :max="100" v-model="target.tint"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow :label="t('param.saturation')" :hint="HINT.saturation" :min="-100" :max="100" v-model="target.saturation"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                      <SliderRow v-if="!isMaskTarget" :label="t('param.vibrance')" :hint="HINT.vibrance"
+                                 :min="-100" :max="100"
+                                 v-model="store.adjustments.vibrance"
+                                 @input="notifyChanged()" @release="notifyCommitted()" />
+                    </div>
+                  </section>
 
-              <!-- 蒙版（视频编辑时不可用） -->
-              <MaskPanel v-else-if="tab === 'mask'" />
+                  <section ref="secColorPicker" class="acc-sec">
+                    <button type="button" class="acc-head" @click="sections.colorPicker = !sections.colorPicker">
+                      <span class="acc-caret" :class="{ open: sections.colorPicker }">▸</span>
+                      <span class="acc-title">{{ t('tab.picker') }} · HSL</span>
+                      <span v-if="target.pickers.length" class="acc-badge num">{{ target.pickers.length }}</span>
+                    </button>
+                    <div v-show="sections.colorPicker" class="acc-body">
+                      <PickerPanel :pickers="target.pickers" />
+                    </div>
+                  </section>
 
-              <!-- 图片降噪（降噪 / 降噪-杂色 / 增加噪点，支持 GPU 运算） -->
-              <DenoisePanel v-else-if="tab === 'denoise'" />
+                  <section ref="secColorGrading" class="acc-sec">
+                    <button type="button" class="acc-head" @click="sections.colorGrading = !sections.colorGrading">
+                      <span class="acc-caret" :class="{ open: sections.colorGrading }">▸</span>
+                      <span class="acc-title">{{ t('tab.grading') }}</span>
+                    </button>
+                    <div v-show="sections.colorGrading" class="acc-body">
+                      <GradingPanel :adj="target" />
+                    </div>
+                  </section>
+                </div>
 
-              <div v-else-if="tab === 'effects'" class="stack">
-                <SliderRow :label="t('param.clarity')" :hint="HINT.clarity" :min="-100" :max="100" v-model="target.clarity"
-                           @input="notifyChanged()" @release="notifyCommitted()" />
-                <SliderRow :label="t('param.sharpness')" :hint="HINT.sharpen" :min="0" :max="100" v-model="target.sharpen"
-                           @input="notifyChanged()" @release="notifyCommitted()" />
-                <SliderRow :label="t('param.dehaze')" :hint="HINT.dehaze" :min="-100" :max="100" v-model="target.dehaze"
-                           @input="notifyChanged()" @release="notifyCommitted()" />
-                <p class="pane-tip">{{ tx('清晰度、锐度与去朦胧用于增强局部反差与层次；黑白/杂色降噪与颗粒位于「降噪」面板。', 'Clarity, sharpen & dehaze refine local contrast; luminance/color denoise and grain live in the Denoise tab.') }}</p>
-              </div>
+                <!-- 裁剪与旋转（视频编辑时不可用） -->
+                <CropPanel v-else-if="tab === 'crop'" />
 
-              <FilterPanel v-else-if="tab === 'filter'" />
+                <!-- 蒙版（视频编辑时不可用） -->
+                <MaskPanel v-else-if="tab === 'mask'" />
 
-              <!-- 仿制图章（侧栏与顶栏入口共用） -->
-              <StampPanel v-else-if="tab === 'stamp'" />
+                <!-- 图片降噪（降噪 / 降噪-杂色 / 增加噪点，支持 GPU 运算） -->
+                <DenoisePanel v-else-if="tab === 'denoise'" />
 
-              <HistoryPanel v-else-if="tab === 'history'" />
-            </template>
+                <div v-else-if="tab === 'effects'" class="stack effects-stack">
+                  <SliderRow :label="t('param.clarity')" :hint="HINT.clarity" :min="-100" :max="100" v-model="target.clarity"
+                             @input="notifyChanged()" @release="notifyCommitted()" />
+                  <SliderRow :label="t('param.sharpness')" :hint="HINT.sharpen" :min="0" :max="100" v-model="target.sharpen"
+                             @input="notifyChanged()" @release="notifyCommitted()" />
+                  <SliderRow :label="t('param.dehaze')" :hint="HINT.dehaze" :min="-100" :max="100" v-model="target.dehaze"
+                             @input="notifyChanged()" @release="notifyCommitted()" />
+                </div>
+
+                <FilterPanel v-else-if="tab === 'filter'" />
+
+                <!-- 仿制图章（侧栏与顶栏入口共用） -->
+                <StampPanel v-else-if="tab === 'stamp'" />
+
+                <HistoryPanel v-else-if="tab === 'history'" />
+              </template>
+            </div>
           </div>
         </aside>
       </div>
@@ -732,10 +743,18 @@ onBeforeUnmount(() => {
   flex: 1;
   display: flex;
   min-height: 0;
+  min-width: 0;
+}
+.body.side-left {
+  flex-direction: row-reverse;
+}
+.body.side-bottom {
+  flex-direction: column;
 }
 .stage {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -746,7 +765,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* ---------- 右侧面板 ---------- */
+/* ---------- 调色面板（右侧 / 左侧 / 下部） ---------- */
 .side {
   flex: none;
   width: 360px;
@@ -757,11 +776,43 @@ onBeforeUnmount(() => {
   border-left: 1px solid var(--border-subtle);
   z-index: 6;
 }
+.body.side-left .side {
+  border-left: 0;
+  border-right: 1px solid var(--border-subtle);
+}
+.body.side-bottom .side {
+  width: 100%;
+  height: 276px;
+  min-height: 204px;
+  max-height: 46vh;
+  border-left: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.side-dock-main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.body.side-bottom .side-dock-main {
+  flex-direction: row;
+}
 
 .side-head {
   flex: none;
   padding: 12px 16px 10px;
   border-bottom: 1px solid var(--border-subtle);
+}
+.body.side-bottom .side-head {
+  width: 224px;
+  padding: 12px 14px;
+  border-bottom: 0;
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 
 .tabs {
@@ -775,18 +826,26 @@ onBeforeUnmount(() => {
   scrollbar-width: none;
 }
 .tabs::-webkit-scrollbar { display: none; }
+.body.side-bottom .tabs {
+  gap: 4px;
+  padding: 0 12px;
+}
 .tab {
   position: relative;
   flex: 1 0 auto;
   height: 34px;
-  padding: 0 3px;
+  padding: 0 4px;
   border: 0;
   background: transparent;
   color: var(--ink-muted);
-  font-size: 11px;
+  font-size: 11.5px;
   white-space: nowrap;
   cursor: pointer;
   transition: color 0.14s var(--ease), opacity 0.14s var(--ease);
+}
+.body.side-bottom .tab {
+  flex: 0 0 auto;
+  padding: 0 12px;
 }
 .tab:hover:not(:disabled) { color: var(--ink-primary); }
 .tab.on { color: var(--ink-primary); font-weight: 600; }
@@ -808,8 +867,25 @@ onBeforeUnmount(() => {
 .side-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   padding: 14px 16px 24px;
+}
+.body.side-bottom .side-body {
+  padding: 12px 18px 16px;
+}
+.body.side-bottom .sec-stack {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px 24px;
+  align-items: start;
+}
+.body.side-bottom .acc-sec {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.body.side-bottom .effects-stack {
+  max-width: 420px;
 }
 
 .stack { display: flex; flex-direction: column; }

@@ -272,9 +272,6 @@ watch(() => store.videoLibrary.length, (n) => {
             <Icon name="close" :size="12" />
           </button>
         </header>
-        <p class="mm-sub">
-          {{ tx('勾选要合并的视频片段并调整先后顺序，将按每段设定的截切区间首尾相连合为一段。', 'Select and order clips to merge sequentially using each clip\'s trim range.') }}
-        </p>
 
         <div class="mm-list">
           <div
@@ -395,11 +392,11 @@ watch(() => store.videoLibrary.length, (n) => {
   background: var(--line-2);
 }
 .cnt {
-  padding: 0 4px;
-  border-radius: 99px;
+  padding: 0 5px;
+  border-radius: var(--r-1);
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 9.5px;
+  font-size: 10px;
 }
 .lut-chip {
   display: inline-flex;

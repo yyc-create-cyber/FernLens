@@ -294,6 +294,80 @@ def test_denoise():
     out = core.process(p, rgb)
     check("降噪流水线输出范围合法", int(out.min()) >= 0 and int(out.max()) <= 255)
 
+    # 杂色降噪：有效抑制大块彩噪且不向高对比边缘溢色
+    base_c = np.full((128, 128, 3), 0.35, np.float32)
+    c_noise = rng.normal(0, 0.09, base_c.shape).astype(np.float32)
+    c_noise -= (c_noise @ core.LUMA)[..., None]
+    noisy_c = np.clip(base_c + c_noise, 0.0, 1.0)
+    den_c = core.apply_denoise_color(noisy_c, 80)
+    c_before = float(np.abs(noisy_c - base_c).mean())
+    c_after = float(np.abs(den_c - base_c).mean())
+    check(f"杂色降噪抑制彩噪（{c_before:.4f} -> {c_after:.4f}）", c_after < c_before * 0.30)
+    check("杂色降噪 0 为恒等", np.array_equal(core.apply_denoise_color(noisy_c, 0), noisy_c))
+    check("杂色降噪输出无 NaN", bool(np.all(np.isfinite(den_c))))
+
+    # 边缘不串色：红块与亮灰块交界处，灰块侧不出现明显红色渗边
+    cedge = np.zeros((96, 96, 3), np.float32)
+    cedge[:, :48] = (0.75, 0.08, 0.08)
+    cedge[:, 48:] = (0.28, 0.28, 0.28)
+    den_ce = core.apply_denoise_color(cedge, 80)
+    bleed = float(np.abs(den_ce[:, 49:53, 0] - den_ce[:, 49:53, 2]).mean())
+    check(f"杂色降噪不跨边缘串色（渗色 {bleed:.4f}）", bleed < 0.06)
+
+    # 杂色降噪多线程并行与单线程逐位一致
+    p_dc = core.Adjustments(denoise=45, denoise_color=70)
+    big_rgb = (rng.random((480, 640, 3)) * 255).astype(np.uint8)
+    big_lin = core.rgb8_to_linear(big_rgb)
+    check("降噪+杂色并行与单线程逐位一致",
+          np.array_equal(core.process_linear(p_dc, big_lin), core._process_band(p_dc, big_lin)))
+
+
+def test_depth_of_field():
+    """光学景深虚化：合焦清晰、背景圆斑散景、高光绽放、近前景柔边遮挡。"""
+    h, w = 240, 320
+    img = np.full((h, w, 3), (25, 30, 40), np.uint8)
+    img[::12, :, :] = (120, 120, 120)
+    img[:, ::12, :] = (120, 120, 120)
+    img[50:55, 250:255] = (255, 245, 220)   # 远景高光点光源
+    img[70:170, 110:210] = (140, 170, 200)  # 合焦主体
+    img[:, :45] = (210, 90, 70)             # 近前景（与背景灰线近似等亮度，考验 RGB 引导）
+    img[:, 20:24] = (60, 180, 140)          # 前景内部纹理
+
+    depth = np.full((h, w), 0.15, np.float32)
+    depth[70:170, 110:210] = 0.55
+    depth[:, :45] = 0.95
+
+    zero = core.apply_depth_of_field(img, depth, focus=0.55, aperture=0.0)
+    check("景深光圈 0 为恒等", np.array_equal(zero, img))
+
+    out = core.apply_depth_of_field(
+        img, depth, focus=0.55, aperture=75.0, dof_range=15.0, bokeh_highlight=50.0
+    )
+    check("景深输出尺寸/类型/范围合法",
+          out.shape == img.shape and out.dtype == np.uint8 and bool(np.all(np.isfinite(out))))
+
+    subj_diff = float(np.abs(out[80:160, 120:200].astype(float)
+                             - img[80:160, 120:200].astype(float)).mean())
+    check(f"景深合焦主体保持清晰（误差 {subj_diff:.3f}）", subj_diff < 1.0)
+
+    bg_before = float(np.abs(np.diff(img[185:230, 100:260].astype(float), axis=1)).mean())
+    bg_after = float(np.abs(np.diff(out[185:230, 100:260].astype(float), axis=1)).mean())
+    check(f"景深背景充分虚化（梯度比 {bg_after / max(bg_before, 1e-6):.3f}）",
+          bg_after < bg_before * 0.55)
+
+    fg_before = float(np.abs(np.diff(img[80:160, 10:35].astype(float), axis=1)).mean())
+    fg_after = float(np.abs(np.diff(out[80:160, 10:35].astype(float), axis=1)).mean())
+    check(f"景深前景虚化无锐像残留（梯度比 {fg_after / max(fg_before, 1e-6):.3f}）",
+          fg_after < fg_before * 0.75)
+
+    spot_before = int((img[35:70, 235:270, 0] > 180).sum())
+    spot_after = int((out[35:70, 235:270, 0] > 100).sum())
+    check(f"景深高光点光源展开为圆形散景光斑（{spot_before} -> {spot_after} px）",
+          spot_after > spot_before * 1.8)
+
+    fg_bleed = float(out[115, 45:50, 0].mean() - img[115, 45:50, 0].mean())
+    check(f"近前景焦外自然半透明遮挡后方边缘（渗入 +{fg_bleed:.1f}）", fg_bleed > 25.0)
+
 
 def test_auto_rule():
     import auto
@@ -1051,6 +1125,7 @@ def main():
     print("== 并行一致性 ==");  test_parallel_equals_serial()
     print("== 效果调节 ==");    test_effects()
     print("== 降噪 ==");        test_denoise()
+    print("== 光学景深 ==");    test_depth_of_field()
     print("== 对比度强度 ==");  test_contrast_strength()
     print("== 去朦胧不发黑 =="); test_dehaze_no_blackout()
     print("== 蒙版 ==");        test_masks()

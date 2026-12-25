@@ -255,13 +255,14 @@ __kernel void rgb_to_ycc_frame(
     vstore3(rgb_to_ycc_g(g), i, dst_ycc);
 }
 
-// 黑白/亮度降噪：仅对 Y 通道做双边滤波，保留 Cr/Cb 不动
+// 黑白/亮度降噪：暗部自适应范围权重双边滤波，保留 Cr/Cb 不动
 __kernel void denoise_luma_kernel(
     __global const float *src_ycc,
     __global float *dst_ycc,
     const int w,
     const int h,
     const int radius,
+    const int step,
     const float inv_2ss,
     const float inv_2sr)
 {
@@ -271,16 +272,19 @@ __kernel void denoise_luma_kernel(
     int idx = y * w + x;
     float3 center = vload3(idx, src_ycc);
     float cy = center.x;
+    // 暗部噪声在感知域更显著，适当放宽暗部范围权重、收紧亮部以保留质感
+    float shadow_boost = 1.0f + 0.42f * (1.0f - clamp(cy * 2.2f, 0.0f, 1.0f));
+    float eff_inv_2sr = inv_2sr / (shadow_boost * shadow_boost);
     float acc = 0.0f;
     float wsum = 0.0f;
     for (int dy = -radius; dy <= radius; ++dy) {
-        int ny = clamp(y + dy, 0, h - 1);
+        int ny = clamp(y + dy * step, 0, h - 1);
         float dy2 = (float)(dy * dy);
         for (int dx = -radius; dx <= radius; ++dx) {
-            int nx = clamp(x + dx, 0, w - 1);
+            int nx = clamp(x + dx * step, 0, w - 1);
             float ny_val = src_ycc[(ny * w + nx) * 3];
             float diff = ny_val - cy;
-            float wt = exp(-((float)(dx * dx) + dy2) * inv_2ss - diff * diff * inv_2sr);
+            float wt = exp(-((float)(dx * dx) + dy2) * inv_2ss - diff * diff * eff_inv_2sr);
             acc += ny_val * wt;
             wsum += wt;
         }
@@ -289,7 +293,7 @@ __kernel void denoise_luma_kernel(
     vstore3((float3)(out_y, center.y, center.z), idx, dst_ycc);
 }
 
-// 亮度细节回注：保留强结构边缘，同时压制平坦区黑白噪点
+// 亮度细节回注：基于去噪图 Sobel 梯度保护相干边缘与纹理，同时保持平坦区与暗部干净
 __kernel void denoise_luma_blend(
     __global const float *orig_ycc,
     __global const float *den_ycc,
@@ -306,30 +310,36 @@ __kernel void denoise_luma_blend(
     int idx = y * w + x;
     float3 orig = vload3(idx, orig_ycc);
     float3 den  = vload3(idx, den_ycc);
-    // 5x5 均值检测同号高频（结构 vs 零均值噪声）
-    float dsum = 0.0f;
-    for (int dy = -2; dy <= 2; ++dy) {
-        int ny = clamp(y + dy, 0, h - 1);
-        for (int dx = -2; dx <= 2; ++dx) {
-            int nx = clamp(x + dx, 0, w - 1);
-            int ni = (ny * w + nx) * 3;
-            dsum += orig_ycc[ni] - den_ycc[ni];
-        }
-    }
-    float struct_mag = fabs(dsum * (1.0f / 25.0f));
-    float t = sstep(thresh, thresh * 3.5f, struct_mag);
-    float k = base_gain + (max_gain - base_gain) * t;
-    float y_out = den.x + (orig.x - den.x) * k;
+
+    int xm = max(x - 1, 0), xp = min(x + 1, w - 1);
+    int ym = max(y - 1, 0), yp = min(y + 1, h - 1);
+    float y00 = den_ycc[(ym * w + xm) * 3];
+    float y01 = den_ycc[(ym * w + x ) * 3];
+    float y02 = den_ycc[(ym * w + xp) * 3];
+    float y10 = den_ycc[(y  * w + xm) * 3];
+    float y12 = den_ycc[(y  * w + xp) * 3];
+    float y20 = den_ycc[(yp * w + xm) * 3];
+    float y21 = den_ycc[(yp * w + x ) * 3];
+    float y22 = den_ycc[(yp * w + xp) * 3];
+    float gx = (y02 + 2.0f * y12 + y22) - (y00 + 2.0f * y10 + y20);
+    float gy = (y20 + 2.0f * y21 + y22) - (y00 + 2.0f * y01 + y02);
+    float grad = hypot(gx, gy) * 0.25f;
+
+    float t = sstep(thresh, thresh * 3.2f, grad);
+    float shadow_att = 0.65f + 0.35f * sstep(0.05f, 0.40f, den.x);
+    float k = base_gain + (max_gain - base_gain) * t * shadow_att;
+    float y_out = clamp(den.x + (orig.x - den.x) * k, 0.0f, 1.0f);
     vstore3((float3)(y_out, den.y, den.z), idx, dst_ycc);
 }
 
-// 降噪-杂色：仅对 Cr/Cb 色度通道做联合双边滤波，保留 Y 通道细节完全不变
+// 降噪-杂色：支持 à-trous 步长的紧致亮度引导联合双边滤波，消除大块彩噪且防跨边渗色
 __kernel void denoise_chroma_kernel(
     __global const float *src_ycc,
     __global float *dst_ycc,
     const int w,
     const int h,
     const int radius,
+    const int step,
     const float inv_2ss,
     const float inv_2sc,
     const float inv_2sy)
@@ -343,10 +353,10 @@ __kernel void denoise_chroma_kernel(
     float acc_cb = 0.0f;
     float wsum = 0.0f;
     for (int dy = -radius; dy <= radius; ++dy) {
-        int ny = clamp(y + dy, 0, h - 1);
+        int ny = clamp(y + dy * step, 0, h - 1);
         float dy2 = (float)(dy * dy);
         for (int dx = -radius; dx <= radius; ++dx) {
-            int nx = clamp(x + dx, 0, w - 1);
+            int nx = clamp(x + dx * step, 0, w - 1);
             float3 nb = vload3(ny * w + nx, src_ycc);
             float dy_l = nb.x - center.x;
             float dcr  = nb.y - center.y;
@@ -706,39 +716,50 @@ def _run_noise(
     cur = b_ycc0
     alt = b_ping
 
-    # 1. 黑白/亮度降噪（Y 通道双边 + 结构细节回注）
+    # 1. 黑白/亮度降噪（细尺度 + 步长 2 粗尺度 à-trous 保边双边 + Sobel 梯度纹理回注）
     if denoise > 0.0:
         a = float(np.clip(denoise / 100.0, 0.0, 1.0))
-        sigma_space = 2.0 + 3.0 * a
-        sigma_y = 0.02 + 0.045 * a
-        radius = int(min(6, max(2, round(sigma_space * 1.5))))
-        inv_2ss = np.float32(0.5 / (sigma_space * sigma_space))
-        inv_2sr = np.float32(0.5 / (sigma_y * sigma_y))
-        # 两遍轻滤（在 GPU 上高效并行且保持中低对比纹理）
+        sigma_space = 1.8 + 2.8 * a
+        sigma_y = 0.022 + 0.048 * a
+        radius_fine = int(min(5, max(2, round(sigma_space * 1.2))))
+        inv_2ss_f = np.float32(0.5 / (sigma_space * sigma_space))
+        inv_2sr_f = np.float32(0.5 / ((sigma_y * 0.85) ** 2))
         st["k_denoise_luma"](q, g2d, l2d, b_ycc0, b_ping,
-                             np.int32(w), np.int32(h), np.int32(radius), inv_2ss, inv_2sr)
+                             np.int32(w), np.int32(h), np.int32(radius_fine), np.int32(1),
+                             inv_2ss_f, inv_2sr_f)
+        # 第二遍步长 2（à-trous）：等效覆盖 2x 低频噪斑且保持核心半径小、执行快
+        step_l = 2 if a > 0.25 else 1
+        radius_c = int(min(4, max(2, round(sigma_space * 0.9))))
+        inv_2sr_c = np.float32(0.5 / ((sigma_y * 1.05) ** 2))
         st["k_denoise_luma"](q, g2d, l2d, b_ping, b_pong,
-                             np.int32(w), np.int32(h), np.int32(radius), inv_2ss, inv_2sr)
-        base_gain = np.float32(1.0 - 0.88 * a)
-        max_gain = np.float32(max(0.32, float(base_gain)))
-        thresh = np.float32(0.008 + 0.012 * a)
+                             np.int32(w), np.int32(h), np.int32(radius_c), np.int32(step_l),
+                             inv_2ss_f, inv_2sr_c)
+        base_gain = np.float32(max(0.0, 0.16 * (1.0 - a)))
+        max_gain = np.float32(max(float(base_gain), 0.44 * (1.0 - 0.52 * a)))
+        thresh = np.float32(0.015 + 0.018 * a)
         st["k_denoise_luma_blend"](q, g2d, l2d, b_ycc0, b_pong, b_ping,
                                    np.int32(w), np.int32(h), base_gain, max_gain, thresh)
         cur = b_ping
         alt = b_pong
 
-    # 2. 降噪-杂色（仅滤 Cr/Cb 色度通道，保留 Y 通道清晰度）
+    # 2. 降噪-杂色（两遍 à-trous 紧致亮度引导联合双边：去细彩噪 + 除大块色斑，防跨边渗色）
     if denoise_color > 0.0:
         ac = float(np.clip(denoise_color / 100.0, 0.0, 1.0))
-        sigma_space_c = 2.2 + 4.0 * ac
-        sigma_c = 0.05 + 0.28 * ac
-        sigma_yg = 0.14 + 0.18 * ac
-        radius_c = int(min(8, max(2, round(sigma_space_c * 1.6))))
+        sigma_space_c = 2.0 + 3.2 * ac
+        sigma_c = 0.05 + 0.26 * ac
+        sigma_yg = 0.055 + 0.075 * ac
+        radius_c = int(min(5, max(2, round(sigma_space_c * 1.1))))
         inv_2ss_c = np.float32(0.5 / (sigma_space_c * sigma_space_c))
         inv_2sc = np.float32(0.5 / (sigma_c * sigma_c))
         inv_2sy = np.float32(0.5 / (sigma_yg * sigma_yg))
+        # Pass 1: 细尺度去彩噪粒子（step=1）
         st["k_denoise_chroma"](q, g2d, l2d, cur, alt,
-                               np.int32(w), np.int32(h), np.int32(radius_c),
+                               np.int32(w), np.int32(h), np.int32(radius_c), np.int32(1),
+                               inv_2ss_c, inv_2sc, inv_2sy)
+        cur, alt = alt, cur
+        # Pass 2: 粗尺度 à-trous 去大块紫绿噪斑（step=2）
+        st["k_denoise_chroma"](q, g2d, l2d, cur, alt,
+                               np.int32(w), np.int32(h), np.int32(radius_c), np.int32(2),
                                inv_2ss_c, inv_2sc, inv_2sy)
         cur, alt = alt, cur
 
